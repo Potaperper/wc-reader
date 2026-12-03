@@ -1,4 +1,4 @@
-﻿package com.potaperper.wereadtv.ui
+package com.potaperper.wereadtv.ui
 
 import android.graphics.Canvas
 import android.graphics.Color
@@ -64,6 +64,8 @@ class ThemePanel(
     private lateinit var pageModeLabel: TextView
     private lateinit var dirMapLabel: TextView
     private lateinit var longPressLabel: TextView
+    private lateinit var autoNextLabel: TextView
+    private lateinit var backKeyLabel: TextView
     private lateinit var textBrightnessLabel: TextView
     private lateinit var boldLabel: TextView
     private lateinit var fontLabel: TextView
@@ -532,6 +534,8 @@ class ThemePanel(
         twoColumnLabel = prefRow("双栏阅读")
         dirMapLabel = prefRow("翻页方向")
         longPressLabel = prefRow("长按方向键")
+        autoNextLabel = prefRow("自动跳下一章")
+        backKeyLabel = prefRow("返回键行为")
         refreshLayoutLabels()
 
         val col = LinearLayout(activity).apply {
@@ -553,6 +557,8 @@ class ThemePanel(
             addView(twoColumnLabel)
             addView(dirMapLabel)
             addView(longPressLabel)
+            addView(autoNextLabel)
+            addView(backKeyLabel)
             addView(space(dip(10)))
             addView(TextView(activity).apply {
                 text = "聚焦后用左右键调整，更改立即生效。\n四角信息悬浮显示，不占用上/下边距。"
@@ -782,16 +788,6 @@ class ThemePanel(
                 setLineSpacing(dip(3).toFloat(), 1.15f)
                 setPadding(dip(4), dip(4), dip(4), dip(18))
             })
-            addView(sectionTitle("更新下载"))
-            addView(updateLineLabel)
-            addView(speedTestBtn)
-            addView(TextView(activity).apply {
-                text = "首次下载会自动测速并记住最快的线路；也可以手动测速。"
-                textSize = 12f
-                setTextColor(TEXT_SUB)
-                setLineSpacing(dip(3).toFloat(), 1.15f)
-                setPadding(dip(4), dip(4), dip(4), dip(18))
-            })
             addView(sectionTitle("自动滚动"))
             addView(autoScrollLabel)
             addView(scrollSpeedLabel)
@@ -860,6 +856,8 @@ class ThemePanel(
             "双栏阅读" -> if (Theme.twoColumn(activity)) "开启" else "关闭"
             "PDF 阅读方式" -> if (Theme.pdfPaged(activity)) "手动翻页" else "连续滚动"
             "长按方向键" -> if (Theme.longPressJump(activity)) "跳到上/下一章" else "连续快进"
+            "自动跳下一章" -> if (Theme.autoNextChapter(activity)) "开启" else "关闭"
+            "返回键行为" -> if (Theme.backKeyExits(activity)) "退出到书架" else "回到阅读"
             "自动检查更新" -> if (Theme.autoCheckUpdate(activity)) "开启" else "关闭"
             "静默下载新版本" -> if (Theme.silentUpdate(activity)) "开启" else "关闭"
             else -> if (Theme.verticalPaging(activity)) "上下键" else "左右键"
@@ -886,6 +884,8 @@ class ThemePanel(
         stylePrefRow(twoColumnLabel, "双栏阅读", twoColumnLabel.hasFocus())
         stylePrefRow(dirMapLabel, "翻页方向", dirMapLabel.hasFocus())
         stylePrefRow(longPressLabel, "长按方向键", longPressLabel.hasFocus())
+        stylePrefRow(autoNextLabel, "自动跳下一章", autoNextLabel.hasFocus())
+        stylePrefRow(backKeyLabel, "返回键行为", backKeyLabel.hasFocus())
         if (::fastJumpSecLabel.isInitialized) {
             stylePrefRow(fastJumpSecLabel, "长按触发时间", fastJumpSecLabel.hasFocus())
             stylePrefRow(fastJumpChaptersLabel, "每次跳跃章数", fastJumpChaptersLabel.hasFocus())
@@ -954,9 +954,21 @@ class ThemePanel(
             addView(actionButton("检查更新") {
                 activity.checkForUpdate { msg -> activity.showToast(msg) }
             })
+            addView(space(dip(18)))
+            addView(sectionTitle("更新下载"))
+            addView(updateLineLabel)
+            addView(speedTestBtn)
+            addView(TextView(activity).apply {
+                text = "首次下载会自动测速并记住最快的线路；也可以手动测速。"
+                textSize = 12f
+                setTextColor(TEXT_SUB)
+                setLineSpacing(dip(3).toFloat(), 1.15f)
+                setPadding(dip(4), dip(4), dip(4), dip(4))
+            })
         }
         stylePrefRow(autoUpdateLabel, "自动检查更新", false)
         stylePrefRow(silentUpdateLabel, "静默下载新版本", false)
+        if (::updateLineLabel.isInitialized) stylePrefRow(updateLineLabel, "下载线路", false)
         return ScrollView(activity).apply { addView(col) }
     }
 
@@ -1050,13 +1062,15 @@ class ThemePanel(
                 add(marginTopLabel)
                 add(marginBottomLabel)
                 add(pageModeLabel)
+                add(twoColumnLabel)
                 add(dirMapLabel)
                 add(longPressLabel)
+                add(autoNextLabel)
+                add(backKeyLabel)
             }
             TAB_EXTRA -> listOf(
                 fastJumpSecLabel, fastJumpChaptersLabel,
                 cornerTL, cornerTR, cornerBL, cornerBR,
-                updateLineLabel, speedTestBtn,
                 autoScrollLabel, scrollSpeedLabel, scrollModeLabel, scrollKeyLabel, pdfScrollLabel,
                 ttsVoiceLabel,
             )
@@ -1217,6 +1231,20 @@ class ThemePanel(
             }
             dirMapLabel -> toggleDirMap()
             longPressLabel -> toggleLongPress()
+            autoNextLabel -> {
+                Theme.setAutoNextChapter(activity, !Theme.autoNextChapter(activity))
+                refreshLayoutLabels()
+                activity.showToast(
+                    if (Theme.autoNextChapter(activity)) "已开启自动跳下一章" else "已关闭自动跳下一章",
+                )
+            }
+            backKeyLabel -> {
+                Theme.setBackKeyExits(activity, !Theme.backKeyExits(activity))
+                refreshLayoutLabels()
+                activity.showToast(
+                    if (Theme.backKeyExits(activity)) "返回键：退出到书架" else "返回键：回到阅读",
+                )
+            }
             fastJumpSecLabel -> {
                 Theme.setFastJumpSec(activity, Theme.fastJumpSec(activity) + dir)
                 refreshLayoutLabels()

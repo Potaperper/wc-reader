@@ -149,9 +149,21 @@ object Theme {
         prefs(ctx).edit().putBoolean("pdfPaged", v).apply()
     }
 
+    /** 顶栏打开时按返回键的行为：true=退出到书架（旧版），false=回到阅读 */
+    fun backKeyExits(ctx: Context): Boolean = prefs(ctx).getBoolean("backKeyExitsReader", false)
+    fun setBackKeyExits(ctx: Context, v: Boolean) {
+        prefs(ctx).edit().putBoolean("backKeyExitsReader", v).apply()
+    }
+
     /** 长按方向键行为：true=跳到上/下一章；false=保持连续快进翻页 */
     fun longPressJump(ctx: Context): Boolean = prefs(ctx).getBoolean("longPressJump", true)
     fun setLongPressJump(ctx: Context, v: Boolean) { prefs(ctx).edit().putBoolean("longPressJump", v).apply() }
+
+    /** 到章尾/章首自动跳到相邻章节；关闭后翻到边界即停 */
+    fun autoNextChapter(ctx: Context): Boolean = prefs(ctx).getBoolean("autoNextChapter", true)
+    fun setAutoNextChapter(ctx: Context, v: Boolean) {
+        prefs(ctx).edit().putBoolean("autoNextChapter", v).apply()
+    }
 
     /** 正文文字颜色覆盖：-1 表示跟随背景自动 */
     fun textColorOverride(ctx: Context): Int = prefs(ctx).getInt("textColorOverride", -1)

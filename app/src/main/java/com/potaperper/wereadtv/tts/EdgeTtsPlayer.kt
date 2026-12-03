@@ -60,6 +60,7 @@ class EdgeTtsPlayer(
         onStatus: (String) -> Unit,
         onDone: () -> Unit,
         onError: (String) -> Unit,
+        onSentence: (String) -> Unit = {},
     ) {
         stop()
         stopFlag = false
@@ -70,7 +71,7 @@ class EdgeTtsPlayer(
         }
         val dir = File(ctx.cacheDir, "edge_tts").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
-        val queue = LinkedBlockingQueue<File>(3)
+        val queue = LinkedBlockingQueue<Pair<File, String>>(3)
         val errorOnce = AtomicBoolean(false)
         fun fail(msg: String) {
             if (errorOnce.compareAndSet(false, true)) {
@@ -91,9 +92,9 @@ class EdgeTtsPlayer(
                         break
                     }
                     if (stopFlag) break
-                    queue.put(file)
+                    queue.put(file to chunk)
                 }
-                queue.put(POISON)
+                queue.put(POISON to "")
             } catch (e: InterruptedException) {
                 // stopped
             } catch (e: Exception) {
@@ -105,13 +106,15 @@ class EdgeTtsPlayer(
             var started = false
             try {
                 while (!stopFlag) {
-                    val file = queue.take()
+                    val item = queue.take()
+                    val file = item.first
                     if (file === POISON) break
                     try {
                         if (!started) {
                             started = true
                             mainHandler.post { onStatus("开始播放") }
                         }
+                        mainHandler.post { onSentence(item.second) }
                         playFile(file)
                     } finally {
                         file.delete()
