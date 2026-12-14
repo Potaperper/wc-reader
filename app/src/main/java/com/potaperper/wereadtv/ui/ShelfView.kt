@@ -245,24 +245,33 @@ class ShelfView(
             isClickable = true
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             // 焦点框：明亮描边 + 微放大，深浅背景都清晰
-            foreground = GradientDrawable().apply {
+            // View.setForeground 是 API 23+，低版本退化为 background
+            setFocusFrame(GradientDrawable().apply {
                 setColor(0x00000000)
                 cornerRadius = dip(12).toFloat()
                 setStroke(0, 0)
-            }
+            })
             setOnFocusChangeListener { v, hasFocus ->
                 v.animate().scaleX(if (hasFocus) 1.06f else 1f)
                     .scaleY(if (hasFocus) 1.06f else 1f)
                     .translationZ(if (hasFocus) dip(10).toFloat() else 0f)
                     .setDuration(140).start()
-                foreground = GradientDrawable().apply {
+                setFocusFrame(GradientDrawable().apply {
                     setColor(if (hasFocus) 0x1AFFFFFF else 0x00000000)
                     cornerRadius = dip(12).toFloat()
                     setStroke(dip(3), if (hasFocus) 0xFFFFFFFF.toInt() else 0)
-                }
+                })
             }
             addView(cover, LayoutParams(dip(150), dip(210)))
             addView(titleView, LayoutParams(dip(150), ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+
+        private fun setFocusFrame(d: GradientDrawable) {
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                foreground = d
+            } else {
+                background = d
+            }
         }
 
         fun bind(book: Book) {

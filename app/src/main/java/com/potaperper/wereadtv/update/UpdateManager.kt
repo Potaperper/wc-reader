@@ -235,7 +235,11 @@ object UpdateManager {
                     file.delete()
                     downloaded = 0
                 }
-                val len = conn.contentLengthLong
+                val len = if (android.os.Build.VERSION.SDK_INT >= 24) {
+                    conn.contentLengthLong
+                } else {
+                    conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                }
                 val total = if (len > 0) downloaded + len else info.sizeBytes
                 conn.inputStream.use { input ->
                     FileOutputStream(file, append).use { out ->

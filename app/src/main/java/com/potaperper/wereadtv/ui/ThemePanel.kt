@@ -954,6 +954,7 @@ class ThemePanel(
             addView(actionButton("检查更新") {
                 activity.checkForUpdate { msg -> activity.showToast(msg) }
             })
+            addView(actionButton("查看上次崩溃日志") { activity.showCrashLog() })
             addView(space(dip(18)))
             addView(sectionTitle("更新下载"))
             addView(updateLineLabel)

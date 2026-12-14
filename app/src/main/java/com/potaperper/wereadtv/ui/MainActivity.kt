@@ -1,4 +1,4 @@
-﻿package com.potaperper.wereadtv.ui
+package com.potaperper.wereadtv.ui
 
 import android.app.Activity
 import android.content.Context
@@ -185,6 +185,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        installCrashLogger()
         root = FrameLayout(this)
         setContentView(root)
 
@@ -717,6 +718,30 @@ class MainActivity : Activity() {
         packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
     } catch (e: Exception) {
         "?"
+    }
+
+    // ---------- 崩溃日志 ----------
+
+    /** 记录未捕获异常到 files/crash_last.txt，用户反馈时可直接查看 */
+    private fun installCrashLogger() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            try {
+                val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val head = "$ts  ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} " +
+                    "Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}) v${currentVersion()}\n"
+                java.io.File(filesDir, "crash_last.txt").writeText(head + android.util.Log.getStackTraceString(e))
+            } catch (_: Throwable) {
+            }
+            prev?.uncaughtException(t, e) ?: android.os.Process.killProcess(android.os.Process.myPid())
+        }
+    }
+
+    fun showCrashLog() {
+        val f = java.io.File(filesDir, "crash_last.txt")
+        val text = if (f.exists()) f.readText().takeLast(4000) else "暂无崩溃记录"
+        showInfoDialog("上次崩溃日志", text)
     }
 
     /** 检查 GitHub Releases：有新版弹出下载对话框，无更新/失败也给出明确提示 */

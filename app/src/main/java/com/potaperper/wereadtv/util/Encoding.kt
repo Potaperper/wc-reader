@@ -1,7 +1,7 @@
 package com.potaperper.wereadtv.util
 
+import android.util.Base64
 import java.security.MessageDigest
-import java.util.Base64
 
 object Encoding {
     fun md5(raw: String): String =
@@ -15,9 +15,14 @@ object Encoding {
 
     /** 与 Node Buffer.from(input, "base64") 类似的宽松解码（忽略非法字符） */
     fun base64Decode(input: String): String {
-        val cleaned = input.filter { it.isLetterOrDigit() || it == '+' || it == '/' }
+        // 只留标准 base64 字母表（原先 java.util.Base64 的 MIME 解码器会忽略其它字符）
+        val cleaned = input.filter {
+            it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/'
+        }
         val bytes = try {
-            Base64.getMimeDecoder().decode(cleaned)
+            // android.util.Base64 要求补全 '='；java.util.Base64 的 MIME 解码器允许缺省
+            val pad = (4 - cleaned.length % 4) % 4
+            Base64.decode(cleaned + "=".repeat(pad), Base64.NO_WRAP)
         } catch (e: Exception) {
             return ""
         }
@@ -25,7 +30,7 @@ object Encoding {
     }
 
     fun base64Encode(input: ByteArray): String =
-        Base64.getEncoder().encodeToString(input)
+        Base64.encodeToString(input, Base64.NO_WRAP)
 
     /**
      * 精确复刻 JS encodeURIComponent：
