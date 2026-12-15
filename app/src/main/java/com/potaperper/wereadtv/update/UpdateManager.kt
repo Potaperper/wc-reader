@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -13,6 +15,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class UpdateInfo(
     val tag: String,
@@ -20,6 +23,8 @@ data class UpdateInfo(
     val notes: String,
     val apkUrl: String,
     val sizeBytes: Long,
+    /** GitHub release asset 的 sha256（形如 sha256:xxxx），可能为空 */
+    val digest: String = "",
 )
 
 /** 下载线路：直连 + 国内镜像 */
@@ -76,6 +81,7 @@ object UpdateManager {
         val assets = json.optJSONArray("assets")
         var apkUrl = ""
         var size = 0L
+        var digest = ""
         if (assets != null) {
             for (i in 0 until assets.length()) {
                 val a = assets.getJSONObject(i)
@@ -83,6 +89,7 @@ object UpdateManager {
                 if (name.endsWith(".apk", ignoreCase = true)) {
                     apkUrl = a.optString("browser_download_url", "")
                     size = a.optLong("size", 0)
+                    digest = a.optString("digest", "")
                     break
                 }
             }
@@ -94,6 +101,7 @@ object UpdateManager {
             notes = json.optString("body", ""),
             apkUrl = apkUrl,
             sizeBytes = size,
+            digest = digest,
         )
     }
 
@@ -169,6 +177,9 @@ object UpdateManager {
 
     // ---------- 下载 ----------
 
+    /** 下载互斥：防止自动更新与手动更新同时写同一个文件，导致内容交错损坏 */
+    private val downloadMutex = Mutex()
+
     /**
      * 下载 APK：优先使用已记住的最快线路，失败自动切换其他线路；
      * 单条线路中断会从已下载的字节处续传，最多重试 3 次。
@@ -178,14 +189,10 @@ object UpdateManager {
         info: UpdateInfo,
         onProgress: (Int) -> Unit,
         onStatus: (String) -> Unit,
-    ): File? {
+    ): File? = downloadMutex.withLock {
         val dir = File(context.getExternalFilesDir(null), "updates").apply { mkdirs() }
         val file = File(dir, "wc-reader-${info.version}.apk")
-        if (file.exists() && file.length() > 0 &&
-            (info.sizeBytes == 0L || file.length() == info.sizeBytes)
-        ) {
-            return file
-        }
+        if (file.exists() && isValidApk(context, file, info)) return@withLock file
         file.delete()
 
         // 自动模式且还没有测速记录：先测速选最快
@@ -199,9 +206,9 @@ object UpdateManager {
         val ordered = orderedSources(preferred)
         for ((i, src) in ordered.withIndex()) {
             onStatus("线路 ${i + 1}/${ordered.size}：${src.label}")
-            if (trySource(src, file, info, onProgress, onStatus)) return file
+            if (trySource(context, src, file, info, onProgress, onStatus)) return@withLock file
         }
-        return null
+        null
     }
 
     private fun orderedSources(preferredId: String): List<UpdateSource> {
@@ -211,6 +218,7 @@ object UpdateManager {
     }
 
     private fun trySource(
+        ctx: Context,
         src: UpdateSource,
         file: File,
         info: UpdateInfo,
@@ -221,6 +229,11 @@ object UpdateManager {
         while (attempt < 3) {
             attempt++
             var downloaded = if (file.exists()) file.length() else 0L
+            // 文件比预期还大：续传出错/被污染，丢弃重来
+            if (info.sizeBytes > 0 && downloaded > info.sizeBytes) {
+                file.delete()
+                downloaded = 0L
+            }
             try {
                 val conn = URL(src.prefix + info.apkUrl).openConnection() as HttpURLConnection
                 conn.connectTimeout = 8000
@@ -231,6 +244,15 @@ object UpdateManager {
                 val code = conn.responseCode
                 if (code !in 200..299) throw IOException("HTTP $code")
                 val append = code == 206 && downloaded > 0
+                if (code == 206 && downloaded > 0) {
+                    // 校验服务端返回的区间确实从我们的断点开始，否则内容会错位
+                    val cr = conn.getHeaderField("Content-Range")
+                    val crStart = cr?.substringAfter("bytes ", "")?.substringBefore('-')?.trim()?.toLongOrNull()
+                    if (crStart != null && crStart != downloaded) {
+                        file.delete()
+                        throw IOException("Content-Range mismatch: $cr, want bytes=$downloaded-")
+                    }
+                }
                 if (!append && downloaded > 0) {
                     file.delete()
                     downloaded = 0
@@ -241,6 +263,11 @@ object UpdateManager {
                     conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
                 }
                 val total = if (len > 0) downloaded + len else info.sizeBytes
+                // 206 续传的剩余长度必须正好补齐到资产大小；否则说明这个“镜像”没按 Range 给数据
+                if (append && len > 0 && info.sizeBytes > 0 && downloaded + len != info.sizeBytes) {
+                    file.delete()
+                    throw IOException("Content-Length mismatch: len=$len downloaded=$downloaded size=${info.sizeBytes}")
+                }
                 conn.inputStream.use { input ->
                     FileOutputStream(file, append).use { out ->
                         val buf = ByteArray(64 * 1024)
@@ -273,18 +300,55 @@ object UpdateManager {
                         }
                     }
                 }
-                val ok = file.length() > 0 &&
-                    (info.sizeBytes <= 0 || file.length() == info.sizeBytes) &&
-                    isZip(file)
-                if (ok) return true
+                if (isValidApk(ctx, file, info)) return true
             } catch (e: Exception) {
                 // 连接中断/超时：保留已下载部分，下一轮续传
             }
             val have = if (file.exists()) file.length() else 0L
-            if (info.sizeBytes > 0 && have >= info.sizeBytes && isZip(file)) return true
+            if (info.sizeBytes > 0 && have > info.sizeBytes) {
+                file.delete()
+                continue
+            }
+            if (have > 0 && isValidApk(ctx, file, info)) return true
             if (have == 0L) continue
         }
         return false
+    }
+
+    /** 校验：大小与 release 资产一致（>0 时）、是 zip、sha256 一致（有 digest 时）、packageManager 能解析 */
+    private fun isValidApk(ctx: Context, file: File, info: UpdateInfo): Boolean {
+        if (!file.exists() || file.length() <= 0) return false
+        if (info.sizeBytes > 0 && file.length() != info.sizeBytes) return false
+        if (!isZip(file)) return false
+        if (!digestMatches(file, info.digest)) return false
+        return try {
+            val pi = ctx.packageManager.getPackageArchiveInfo(file.absolutePath, 0) ?: return false
+            if (pi.packageName != ctx.packageName) return false
+            if (info.version.isNotEmpty() && pi.versionName != info.version) return false
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun digestMatches(file: File, digest: String): Boolean {
+        if (digest.isEmpty()) return true
+        val expected = digest.removePrefix("sha256:").trim().lowercase()
+        if (expected.isEmpty()) return true
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { ins ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) } == expected
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun isZip(file: File): Boolean = try {

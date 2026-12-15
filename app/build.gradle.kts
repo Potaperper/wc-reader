@@ -11,8 +11,8 @@ android {
         applicationId = "com.potaperper.wereadtv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.0.25"
+        versionCode = 27
+        versionName = "1.0.26"
     }
 
     buildTypes {
