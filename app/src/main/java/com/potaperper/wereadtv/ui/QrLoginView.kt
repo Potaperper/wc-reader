@@ -101,17 +101,25 @@ class QrLoginView(
     fun showQr(content: String) {
         val size = 560
         val hints = mapOf(EncodeHintType.MARGIN to 1)
-        val matrix = try {
-            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
-        } catch (e: Exception) {
+        val bmp = try {
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
+            val w = matrix.width
+            val h = matrix.height
+            val pixels = IntArray(w * h)
+            val black = 0xFF000000.toInt()
+            val white = 0xFFFFFFFF.toInt()
+            for (y in 0 until h) {
+                val rowOff = y * w
+                for (x in 0 until w) {
+                    pixels[rowOff + x] = if (matrix[x, y]) black else white
+                }
+            }
+            Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565).apply {
+                setPixels(pixels, 0, w, 0, 0, w, h)
+            }
+        } catch (_: Throwable) {
             setStatus("二维码生成失败")
             return
-        }
-        val bmp = Bitmap.createBitmap(matrix.width, matrix.height, Bitmap.Config.RGB_565)
-        for (x in 0 until matrix.width) {
-            for (y in 0 until matrix.height) {
-                bmp.setPixel(x, y, if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
-            }
         }
         qrImage.setImageBitmap(bmp)
     }

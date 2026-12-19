@@ -16,9 +16,12 @@ object Encoding {
     /** 与 Node Buffer.from(input, "base64") 类似的宽松解码（忽略非法字符） */
     fun base64Decode(input: String): String {
         // 只留标准 base64 字母表（原先 java.util.Base64 的 MIME 解码器会忽略其它字符）
-        val cleaned = input.filter {
+        val rawCleaned = input.filter {
             it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '+' || it == '/'
         }
+        // len % 4 == 1 是非法 base64 长度，丢弃尾部孤立字符避免 decode 抛异常
+        val cleaned = if (rawCleaned.length % 4 == 1) rawCleaned.dropLast(1) else rawCleaned
+        if (cleaned.isEmpty()) return ""
         val bytes = try {
             // android.util.Base64 要求补全 '='；java.util.Base64 的 MIME 解码器允许缺省
             val pad = (4 - cleaned.length % 4) % 4

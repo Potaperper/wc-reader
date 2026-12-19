@@ -70,39 +70,45 @@ object UpdateManager {
     /** 拉取最新 release 信息；失败返回 null */
     fun fetchLatest(): UpdateInfo? {
         val conn = URL(API).openConnection() as HttpURLConnection
-        conn.connectTimeout = 8000
-        conn.readTimeout = 10000
-        conn.setRequestProperty("User-Agent", "WC-reader")
-        conn.setRequestProperty("Accept", "application/vnd.github+json")
-        val text = conn.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(text)
-        val tag = json.optString("tag_name", "")
-        if (tag.isEmpty()) return null
-        val assets = json.optJSONArray("assets")
-        var apkUrl = ""
-        var size = 0L
-        var digest = ""
-        if (assets != null) {
-            for (i in 0 until assets.length()) {
-                val a = assets.getJSONObject(i)
-                val name = a.optString("name", "")
-                if (name.endsWith(".apk", ignoreCase = true)) {
-                    apkUrl = a.optString("browser_download_url", "")
-                    size = a.optLong("size", 0)
-                    digest = a.optString("digest", "")
-                    break
+        return try {
+            conn.connectTimeout = 8000
+            conn.readTimeout = 10000
+            conn.setRequestProperty("User-Agent", "WC-reader")
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(text)
+            val tag = json.optString("tag_name", "")
+            if (tag.isEmpty()) return null
+            val assets = json.optJSONArray("assets")
+            var apkUrl = ""
+            var size = 0L
+            var digest = ""
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    val name = a.optString("name", "")
+                    if (name.endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = a.optString("browser_download_url", "")
+                        size = a.optLong("size", 0)
+                        digest = a.optString("digest", "")
+                        break
+                    }
                 }
             }
+            if (apkUrl.isEmpty()) return null
+            UpdateInfo(
+                tag = tag,
+                version = tag.trimStart('v'),
+                notes = json.optString("body", ""),
+                apkUrl = apkUrl,
+                sizeBytes = size,
+                digest = digest,
+            )
+        } finally {
+            try { conn.disconnect() } catch (_: Exception) {}
         }
-        if (apkUrl.isEmpty()) return null
-        return UpdateInfo(
-            tag = tag,
-            version = tag.trimStart('v'),
-            notes = json.optString("body", ""),
-            apkUrl = apkUrl,
-            sizeBytes = size,
-            digest = digest,
-        )
     }
 
     /** 语义化版本比较：remote 是否比 local 新 */
@@ -131,18 +137,20 @@ object UpdateManager {
     }
 
     private fun testOne(src: UpdateSource, apkUrl: String): SpeedResult {
+        var conn: HttpURLConnection? = null
         return try {
-            val conn = URL(src.prefix + apkUrl).openConnection() as HttpURLConnection
-            conn.connectTimeout = 5000
-            conn.readTimeout = 6000
-            conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "WC-reader")
-            conn.setRequestProperty("Range", "bytes=0-524287")
-            val code = conn.responseCode
+            val c = URL(src.prefix + apkUrl).openConnection() as HttpURLConnection
+            conn = c
+            c.connectTimeout = 5000
+            c.readTimeout = 6000
+            c.instanceFollowRedirects = true
+            c.setRequestProperty("User-Agent", "WC-reader")
+            c.setRequestProperty("Range", "bytes=0-524287")
+            val code = c.responseCode
             if (code !in 200..299) return SpeedResult(src, 0, false)
             val start = System.currentTimeMillis()
             var total = 0L
-            conn.inputStream.use { ins ->
+            c.inputStream.use { ins ->
                 val buf = ByteArray(32 * 1024)
                 while (total < 512 * 1024) {
                     val n = ins.read(buf)
@@ -155,6 +163,8 @@ object UpdateManager {
             SpeedResult(src, (total / seconds / 1024).toInt(), total > 0)
         } catch (e: Exception) {
             SpeedResult(src, 0, false)
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
@@ -190,7 +200,8 @@ object UpdateManager {
         onProgress: (Int) -> Unit,
         onStatus: (String) -> Unit,
     ): File? = downloadMutex.withLock {
-        val dir = File(context.getExternalFilesDir(null), "updates").apply { mkdirs() }
+        val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val dir = File(baseDir, "updates").apply { mkdirs() }
         val file = File(dir, "wc-reader-${info.version}.apk")
         if (file.exists() && isValidApk(context, file, info)) return@withLock file
         file.delete()
@@ -234,19 +245,21 @@ object UpdateManager {
                 file.delete()
                 downloaded = 0L
             }
+            var conn: HttpURLConnection? = null
             try {
-                val conn = URL(src.prefix + info.apkUrl).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000
-                conn.readTimeout = 12000
-                conn.instanceFollowRedirects = true
-                conn.setRequestProperty("User-Agent", "WC-reader")
-                if (downloaded > 0) conn.setRequestProperty("Range", "bytes=$downloaded-")
-                val code = conn.responseCode
+                val c = URL(src.prefix + info.apkUrl).openConnection() as HttpURLConnection
+                conn = c
+                c.connectTimeout = 8000
+                c.readTimeout = 12000
+                c.instanceFollowRedirects = true
+                c.setRequestProperty("User-Agent", "WC-reader")
+                if (downloaded > 0) c.setRequestProperty("Range", "bytes=$downloaded-")
+                val code = c.responseCode
                 if (code !in 200..299) throw IOException("HTTP $code")
                 val append = code == 206 && downloaded > 0
                 if (code == 206 && downloaded > 0) {
                     // 校验服务端返回的区间确实从我们的断点开始，否则内容会错位
-                    val cr = conn.getHeaderField("Content-Range")
+                    val cr = c.getHeaderField("Content-Range")
                     val crStart = cr?.substringAfter("bytes ", "")?.substringBefore('-')?.trim()?.toLongOrNull()
                     if (crStart != null && crStart != downloaded) {
                         file.delete()
@@ -258,9 +271,9 @@ object UpdateManager {
                     downloaded = 0
                 }
                 val len = if (android.os.Build.VERSION.SDK_INT >= 24) {
-                    conn.contentLengthLong
+                    c.contentLengthLong
                 } else {
-                    conn.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+                    c.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
                 }
                 val total = if (len > 0) downloaded + len else info.sizeBytes
                 // 206 续传的剩余长度必须正好补齐到资产大小；否则说明这个“镜像”没按 Range 给数据
@@ -268,7 +281,7 @@ object UpdateManager {
                     file.delete()
                     throw IOException("Content-Length mismatch: len=$len downloaded=$downloaded size=${info.sizeBytes}")
                 }
-                conn.inputStream.use { input ->
+                c.inputStream.use { input ->
                     FileOutputStream(file, append).use { out ->
                         val buf = ByteArray(64 * 1024)
                         var lastPct = -1
@@ -303,6 +316,8 @@ object UpdateManager {
                 if (isValidApk(ctx, file, info)) return true
             } catch (e: Exception) {
                 // 连接中断/超时：保留已下载部分，下一轮续传
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
             val have = if (file.exists()) file.length() else 0L
             if (info.sizeBytes > 0 && have > info.sizeBytes) {

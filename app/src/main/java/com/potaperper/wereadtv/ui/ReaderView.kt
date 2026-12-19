@@ -3,11 +3,21 @@ package com.potaperper.wereadtv.ui
 import android.annotation.SuppressLint
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
 import android.view.ViewGroup
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.AdapterView
@@ -20,12 +30,15 @@ import android.widget.TextView
 import com.potaperper.wereadtv.model.Book
 import com.potaperper.wereadtv.model.Chapter
 import com.potaperper.wereadtv.model.ChapterContent
+import com.potaperper.wereadtv.tts.EdgeTtsPlayer
+import com.potaperper.wereadtv.util.LocalProgress
 import com.potaperper.wereadtv.util.Theme
+import org.json.JSONObject
+import org.json.JSONTokener
 
 /**
- * 阅读器：WebView + CSS 多栏分页（epub.js 同款机制）。
+ * 阅读器：WebView + CSS 多栏分页（并兼容 Chromium < 87 / 老旧电视 WebView 的自动竖向分页兜底）。
  * 每一栏即一页，浏览器保证只在行边界换栏，杜绝半行字；
- * 原书 CSS 的行距/负边距不再影响分页正确性。
  * 顶栏为浮层（不挤压正文）；目录书名独立置顶。
  */
 class ReaderView(
@@ -35,14 +48,17 @@ class ReaderView(
 ) : FrameLayout(activity) {
 
     companion object {
+        private val SAFE_FONT_NAME = Regex("^[a-zA-Z0-9._-]+$")
+        private const val MAX_RENDER_CRASH_RETRIES = 3
+
         private fun pageHtml(bg: Int, fg: Int) = """
 <!DOCTYPE html>
 <html><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='viewport' content='width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no'>
 <style id='chapter-style'></style>
-<style>
-html,body{margin:0;padding:0;background:${Theme.toHex(bg)};height:100%;overflow:hidden;}
-#viewport{position:fixed;inset:0;overflow:hidden;}
+<style id='wr-base-style'>
+html,body{margin:0;padding:0;background:${Theme.toHex(bg)};width:100%;height:100%;overflow:hidden;}
+#viewport{position:fixed;top:0;right:0;bottom:0;left:0;width:100%;height:100%;overflow:hidden;}
 @font-face{font-family:'WC-Serif';src:url('https://wc-reader.local/fonts/noto_serif_sc.woff2');}
 @font-face{font-family:'WC-Sans';src:url('https://wc-reader.local/fonts/noto_sans_sc.woff2');}
 @font-face{font-family:'WC-Kai';src:url('https://wc-reader.local/fonts/lxgw_wenkai.woff2');}
@@ -51,13 +67,17 @@ html,body{margin:0;padding:0;background:${Theme.toHex(bg)};height:100%;overflow:
 @font-face{font-family:'WC-Glow';src:url('https://wc-reader.local/fonts/glow_sans.woff2');}
 @font-face{font-family:'WC-Smiley';src:url('https://wc-reader.local/fonts/smiley_sans.woff2');}
 #pager{
-  height:100%;box-sizing:border-box;
+  width:100%;height:100%;box-sizing:border-box;
   color:${Theme.toHex(fg)};
   font-size:24px;line-height:1.8;
+  -webkit-column-fill:auto;
   column-fill:auto;
+  overflow-wrap:break-word;
+  word-wrap:break-word;
   transform:translateX(0);
 }
 #pager img{max-width:100%!important;max-height:calc(100vh - 80px)!important;height:auto!important;margin:0.5em auto;border-radius:4px;}
+#pager svg,#pager table,#pager pre{max-width:100%!important;}
 #pager a{color:#4a90d9;text-decoration:none;}
 /* 脚注标记：纯上标彩色数字（无方框），注释内容通过长按 OK / 顶栏“注释”查看 */
 #pager sup.wr-note{font-size:0.68em;line-height:1;color:#3a7bd5;vertical-align:super;margin:0 1px;font-weight:normal;}
@@ -65,16 +85,17 @@ html,body{margin:0;padding:0;background:${Theme.toHex(bg)};height:100%;overflow:
 #pager p.ft,#pager div.ft{display:none!important;}
 /* 连续滚动模式：取消多栏，按正常文档流纵向滚动 */
 html.wr-scroll, html.wr-scroll body{height:auto!important;overflow-y:auto!important;overflow-x:hidden!important;}
-html.wr-scroll #viewport{position:static!important;inset:auto!important;overflow:visible!important;}
-html.wr-scroll #pager{columns:auto!important;column-width:auto!important;height:auto!important;width:auto!important;transform:none!important;transition:none!important;}
+html.wr-scroll #viewport{position:static!important;top:auto!important;right:auto!important;bottom:auto!important;left:auto!important;width:auto!important;height:auto!important;overflow:visible!important;}
+html.wr-scroll #pager{columns:auto!important;-webkit-column-count:auto!important;column-count:auto!important;-webkit-column-width:auto!important;column-width:auto!important;height:auto!important;width:auto!important;transform:none!important;transition:none!important;}
 html.wr-pdf #pager img{max-height:none!important;}
 /* 朗读当前句高亮：半透明底色，深色/浅色主题都可见 */
-#pager .wr-tts-hl{background:rgba(255,196,35,.42);border-radius:3px;box-shadow:0 0 0 1px rgba(255,196,35,.25);}
+#pager .wr-tts-hl{background:rgba(255,196,35,.42)!important;border-radius:3px;box-shadow:0 0 0 1px rgba(255,196,35,.25);}
 </style>
 <script>
 window.__page = 0;
 window.__totalPages = 1;
 window.__themeBg = '${Theme.toHex(bg)}';
+window.__themeFg = '${Theme.toHex(fg)}';
 window.__marginPx = 72;
 window.__marginYPx = 44;
 window.__marginTopPx = 44;
@@ -84,55 +105,183 @@ window.__scrollMode = false;
 window.__twoColumn = false;
 window.__pdfMode = false;
 window.__autoRaf = 0;
-var GAP_FACTOR = 2;  /* 栏间距 = 2×边距，视觉上即左右页边距 */
+window.__vPaged = false;
+window.__vStep = 1;
+window.__forceVPaged = false;
+window.__renderSeq = 0;
+window.__imgTimeout = 0;
+window.__imgRelayoutTimer = 0;
+window.__resizeTimer = 0;
+window.__configReady = false;
+window.__hasContent = false;
 
 function pagerEl(){ return document.getElementById('pager'); }
-/** 多栏布局：列宽 = 屏宽 - 2×边距；gap 恰好补齐使每页平移正好一个屏宽 */
+function viewportEl(){ return document.getElementById('viewport'); }
+
+function viewportSize(){
+  var w = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
+  var h = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+  return { w: w, h: h };
+}
+
+function matchesClosest(el, sel){
+  var cur = el;
+  while (cur && cur.nodeType === 1) {
+    var fn = cur.matches || cur.webkitMatchesSelector || cur.msMatchesSelector;
+    if (fn && fn.call(cur, sel)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function effectiveMargins(w, h){
+  var m = Math.max(0, Math.min(window.__marginPx, Math.floor(w * 0.22)));
+  var mt = Math.max(0, Math.min(window.__marginTopPx, Math.floor(h * 0.3)));
+  var mb = Math.max(0, Math.min(window.__marginBottomPx, Math.floor(h * 0.3)));
+  return { m: m, mt: mt, mb: mb };
+}
+
+function clearPagerColumnInline(pager){
+  var props = [
+    'width', 'height', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom',
+    'column-count', '-webkit-column-count',
+    'column-width', '-webkit-column-width',
+    'column-gap', '-webkit-column-gap',
+    'column-fill', '-webkit-column-fill',
+    'transform', '-webkit-transform', 'transition', '-webkit-transition'
+  ];
+  for (var i = 0; i < props.length; i++) pager.style.removeProperty(props[i]);
+}
+
+function notifyLayoutChanged(){
+  try {
+    if (window.AndroidBridge && AndroidBridge.onLayoutChanged) {
+      AndroidBridge.onLayoutChanged(window.__totalPages, window.__renderSeq);
+    }
+  } catch(e){}
+}
+
+/** 多栏布局：列宽自适应；双栏/单栏均保证平移步长精确等于一屏宽度。极端老旧内核自动降级为竖向分页 */
 function relayout(){
   if (window.__scrollMode) return;
   var pager = pagerEl();
-  var w = window.innerWidth;
-  var colw, gap;
-  if (window.__twoColumn) {
-    colw = Math.max(160, (w - 4 * window.__marginPx) / 2);
-    gap = 2 * window.__marginPx;
+  if (!pager) return;
+  var sz = viewportSize();
+  var w = sz.w;
+  var h = sz.h;
+  if (w <= 0 || h <= 0) return;
+
+  var mg = effectiveMargins(w, h);
+  var m = mg.m, mt = mg.mt, mb = mg.mb;
+  var useTwoCol = !!window.__twoColumn && (w - 4 * m) >= 320;
+  var gap = 2 * m;
+
+  pager.style.setProperty('box-sizing', 'border-box', 'important');
+  pager.style.setProperty('width', w + 'px', 'important');
+  pager.style.setProperty('height', h + 'px', 'important');
+  pager.style.setProperty('padding-left', m + 'px', 'important');
+  pager.style.setProperty('padding-right', m + 'px', 'important');
+  pager.style.setProperty('padding-top', mt + 'px', 'important');
+  pager.style.setProperty('padding-bottom', mb + 'px', 'important');
+
+  if (window.__forceVPaged) {
+    pager.style.removeProperty('column-count');
+    pager.style.removeProperty('-webkit-column-count');
+    pager.style.removeProperty('column-width');
+    pager.style.removeProperty('-webkit-column-width');
+    pager.style.removeProperty('column-gap');
+    pager.style.removeProperty('-webkit-column-gap');
   } else {
-    colw = w - 2 * window.__marginPx;
-    gap = 2 * window.__marginPx;
+    pager.style.setProperty('column-gap', gap + 'px', 'important');
+    pager.style.setProperty('-webkit-column-gap', gap + 'px', 'important');
+    pager.style.setProperty('column-fill', 'auto', 'important');
+    pager.style.setProperty('-webkit-column-fill', 'auto', 'important');
+    if (useTwoCol) {
+      pager.style.setProperty('column-count', '2', 'important');
+      pager.style.setProperty('-webkit-column-count', '2', 'important');
+      pager.style.setProperty('column-width', 'auto', 'important');
+      pager.style.setProperty('-webkit-column-width', 'auto', 'important');
+    } else {
+      var colw = Math.max(120, w - 2 * m);
+      pager.style.setProperty('column-count', '1', 'important');
+      pager.style.setProperty('-webkit-column-count', '1', 'important');
+      pager.style.setProperty('column-width', colw + 'px', 'important');
+      pager.style.setProperty('-webkit-column-width', colw + 'px', 'important');
+    }
   }
-  pager.style.columnWidth = colw + 'px';
-  pager.style.columnGap = gap + 'px';
-  pager.style.paddingLeft = window.__marginPx + 'px';
-  pager.style.paddingRight = window.__marginPx + 'px';
-  pager.style.width = w + 'px';
-  /* 双栏时一屏两栏，翻页步长仍是整屏宽度 */
-  window.__totalPages = Math.max(1, Math.round((pager.scrollWidth - 2 * window.__marginPx) / w + 0.5));
+
+  // 强制同步重排并测量
+  var _force = pager.offsetHeight;
+  var sw = pager.scrollWidth || w;
+  var sh = pager.scrollHeight || h;
+
+  if (window.__forceVPaged || (sw <= w + 4 && sh > h + 24)) {
+    window.__vPaged = true;
+    window.__vStep = Math.max(100, h - mt - mb);
+    window.__totalPages = Math.max(1, Math.ceil(Math.max(0, sh - h - 4) / window.__vStep) + 1);
+  } else {
+    window.__vPaged = false;
+    window.__vStep = h;
+    var pages = Math.ceil((sw - 2) / w);
+    window.__totalPages = (isFinite(pages) && pages >= 1) ? pages : 1;
+  }
+
   console.log('PAGER_DBG ' + JSON.stringify({
-    w: w, colw: colw, gap: gap, scrollW: pager.scrollWidth,
-    total: window.__totalPages, page: window.__page,
+    w: w, h: h, m: m, twoCol: useTwoCol, vPaged: window.__vPaged,
+    scrollW: sw, scrollH: sh, total: window.__totalPages, page: window.__page,
     textLen: (pager.textContent || '').length
   }));
 }
+
 function updateHud(){
   var hud = document.getElementById('hud');
   if (hud) hud.textContent = (window.__page + 1) + ' / ' + window.__totalPages;
 }
+
+function applyTransform(pager, x, y, smooth){
+  var tr = smooth ? 'transform .22s ease-out' : 'none';
+  pager.style.transition = tr;
+  pager.style.webkitTransition = smooth ? '-webkit-transform .22s ease-out' : 'none';
+  var val = (y !== 0) ? ('translateY(' + y + 'px)') : ('translateX(' + x + 'px)');
+  pager.style.transform = val;
+  pager.style.webkitTransform = val;
+}
+
 function goTo(p, instant){
+  if (window.__scrollMode) return;
   relayout();
-  window.__page = Math.max(0, Math.min(p, window.__totalPages - 1));
+  var total = Math.max(1, window.__totalPages || 1);
+  window.__page = Math.max(0, Math.min(p, total - 1));
   var pager = pagerEl();
-  var unit = window.innerWidth;  /* colw + gap = innerWidth */
-  /* 第 0 页的左边距已由 padding-left 提供，不额外平移 */
-  var offset = -window.__page * unit;
+  if (!pager) return;
+  var sz = viewportSize();
   var smooth = (instant === true) ? false : !window.__instant;
-  pager.style.transition = smooth ? 'transform .22s ease-out' : 'none';
-  pager.style.transform = 'translateX(' + offset + 'px)';
-  // 保险：任何情况下都不允许文档横向滚动（否则 fixed 视口会整体偏移）
+  if (window.__vPaged) {
+    var maxShift = Math.max(0, (pager.scrollHeight || sz.h) - sz.h);
+    var offsetY = -Math.min(window.__page * window.__vStep, maxShift);
+    applyTransform(pager, 0, offsetY, smooth);
+  } else {
+    var offsetX = -window.__page * sz.w;
+    applyTransform(pager, offsetX, 0, smooth);
+  }
   if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
   updateHud();
 }
-window.tryNext = function(){ relayout(); if (window.__page >= window.__totalPages - 1) return false; goTo(window.__page + 1); return true; };
-window.tryPrev = function(){ relayout(); if (window.__page <= 0) return false; goTo(window.__page - 1); return true; };
+
+window.tryNext = function(){
+  if (window.__scrollMode) return false;
+  relayout();
+  if (window.__page >= window.__totalPages - 1) return false;
+  goTo(window.__page + 1);
+  return true;
+};
+window.tryPrev = function(){
+  if (window.__scrollMode) return false;
+  relayout();
+  if (window.__page <= 0) return false;
+  goTo(window.__page - 1);
+  return true;
+};
 window.gotoLast = function(){ relayout(); goTo(window.__totalPages - 1, true); };
 window.gotoFraction = function(f){
   relayout();
@@ -140,6 +289,7 @@ window.gotoFraction = function(f){
   goTo(p, true);
 };
 window.pageInfo = function(){ return window.__page + ',' + window.__totalPages; };
+
 function textOffsetOf(root, node, offset){
   var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
   var acc = 0, n;
@@ -149,15 +299,17 @@ function textOffsetOf(root, node, offset){
   }
   return -1;
 }
+
 /** 取从某个字符偏移开始到本章结尾的纯文本（供 TTS 朗读） */
 window.textFromOffset = function(offset){
   var pager = pagerEl();
+  if (!pager) return '';
   var walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT, null, false);
   var acc = 0, out = '', n;
   while ((n = walker.nextNode())) {
     var len = n.nodeValue.length;
     var el = n.parentElement;
-    if (el && el.closest('p.ft, div.ft, sup.wr-note')) { acc += len; continue; }
+    if (el && matchesClosest(el, 'p.ft, div.ft, sup.wr-note')) { acc += len; continue; }
     if (acc + len > offset) {
       var st = Math.max(0, offset - acc);
       out += n.nodeValue.substring(st);
@@ -168,53 +320,88 @@ window.textFromOffset = function(offset){
   }
   return out;
 };
+
+/** 将 capturePosition 的原始文本偏移换算为 TTS 构建映射表中的游标位置 */
+window.setTtsCursorFromRawOffset = function(rawOffset){
+  var pager = pagerEl();
+  if (!pager || rawOffset <= 0) { window.__ttsCursor = 0; return; }
+  var walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT, null, false);
+  var rawAcc = 0, ttsAcc = 0, n;
+  while ((n = walker.nextNode())) {
+    var len = n.nodeValue.length;
+    var el = n.parentElement;
+    var skipped = el && matchesClosest(el, 'p.ft, div.ft, sup.wr-note');
+    if (rawAcc + len > rawOffset) {
+      if (!skipped) ttsAcc += Math.max(0, rawOffset - rawAcc);
+      break;
+    }
+    rawAcc += len;
+    if (!skipped) {
+      ttsAcc += len;
+      var p = n.parentNode;
+      if (p && /^(P|DIV|H1|H2|H3|H4|LI|BLOCKQUOTE|BR)$/.test(p.nodeName)) ttsAcc += 1;
+    }
+  }
+  window.__ttsCursor = ttsAcc;
+};
+
 /* 记录当前页/当前滚动位置左上角第一个字符在整章文本中的偏移 */
 window.capturePosition = function(){
   var pager = pagerEl();
   var off = -1;
   var percent = 0;
+  if (!pager) return '-1,0';
   try {
+    var sz = viewportSize();
+    var mg = effectiveMargins(sz.w, sz.h);
     if (window.__scrollMode) {
-      var r0 = document.caretRangeFromPoint ? document.caretRangeFromPoint(window.__marginPx + 6, window.__marginTopPx + 10) : null;
+      var r0 = document.caretRangeFromPoint ? document.caretRangeFromPoint(mg.m + 6, mg.mt + 10) : null;
       if (r0 && pager.contains(r0.startContainer)) {
         off = textOffsetOf(pager, r0.startContainer, r0.startOffset);
       }
-      var max0 = document.body.scrollHeight - window.innerHeight;
-      percent = max0 > 0 ? window.scrollY * 100 / max0 : 0;
+      var max0 = document.body.scrollHeight - sz.h;
+      percent = max0 > 0 ? Math.max(0, Math.min(100, window.scrollY * 100 / max0)) : 0;
     } else {
       var page = window.__page;
       percent = window.__totalPages > 1 ? page * 100 / (window.__totalPages - 1) : 0;
-      var unit = window.innerWidth;
+      var prevT = pager.style.transform;
       var prevTr = pager.style.transition;
-      pager.style.transition = 'none';
-      pager.style.transform = 'translateX(' + (-page * unit) + 'px)';
-      var x = window.__marginPx + 6;
-      var ys = [
-        window.__marginTopPx + 6,
-        window.__marginTopPx + 16,
-        window.__marginTopPx + 30
-      ];
+      if (window.__vPaged) {
+        var maxShift = Math.max(0, (pager.scrollHeight || sz.h) - sz.h);
+        applyTransform(pager, 0, -Math.min(page * window.__vStep, maxShift), false);
+      } else {
+        applyTransform(pager, -page * sz.w, 0, false);
+      }
+      var xs = [mg.m + 6, mg.m + 24];
+      var ys = [mg.mt + 6, mg.mt + 20, mg.mt + 40, mg.mt + 70, mg.mt + 110];
       for (var yi = 0; yi < ys.length && off < 0; yi++) {
-        var r = document.caretRangeFromPoint ? document.caretRangeFromPoint(x, ys[yi]) : null;
-        if (r && pager.contains(r.startContainer)) {
-          off = textOffsetOf(pager, r.startContainer, r.startOffset);
+        for (var xi = 0; xi < xs.length && off < 0; xi++) {
+          var r = document.caretRangeFromPoint ? document.caretRangeFromPoint(xs[xi], ys[yi]) : null;
+          if (r && pager.contains(r.startContainer)) {
+            off = textOffsetOf(pager, r.startContainer, r.startOffset);
+          }
         }
       }
       if (off < 0) {
-        // 兜底：按页数比例估算本章偏移，避免直接回到章首
         var totalChars = (pager.textContent || '').length;
         if (window.__totalPages > 1 && totalChars > 0) {
           off = Math.round(totalChars * page / (window.__totalPages - 1));
         }
       }
+      pager.style.transform = prevT;
+      pager.style.webkitTransform = prevT;
       pager.style.transition = prevTr;
     }
   } catch(e) {}
   return off + ',' + percent;
 };
+
 /* 按字符偏移恢复位置（排版变化后仍能回到同一段） */
 window.restorePosition = function(offset, percent){
   var pager = pagerEl();
+  if (!pager) return 0;
+  var sz = viewportSize();
+  var mg = effectiveMargins(sz.w, sz.h);
   if (window.__scrollMode) {
     var y = -1;
     if (offset >= 0) {
@@ -227,16 +414,20 @@ window.restorePosition = function(offset, percent){
         }
         if (n0) {
           var lo = Math.max(0, Math.min(offset - a0, n0.nodeValue.length));
+          var le = Math.min(lo + 1, n0.nodeValue.length);
           var rr = document.createRange();
-          rr.setStart(n0, lo); rr.setEnd(n0, lo);
-          y = rr.getBoundingClientRect().top + window.scrollY;
+          rr.setStart(n0, lo); rr.setEnd(n0, le);
+          var rect0 = rr.getBoundingClientRect();
+          if (rect0 && (rect0.height > 0 || rect0.width > 0 || lo === le)) {
+            y = rect0.top + window.scrollY;
+          }
         }
       } catch(e) {}
     }
     if (y >= 0) {
-      window.scrollTo(0, Math.max(0, y - window.__marginTopPx));
+      window.scrollTo(0, Math.max(0, y - mg.mt));
     } else if (percent > 0) {
-      var mx = Math.max(0, document.body.scrollHeight - window.innerHeight);
+      var mx = Math.max(0, document.body.scrollHeight - sz.h);
       window.scrollTo(0, mx * percent / 100);
     } else {
       window.scrollTo(0, 0);
@@ -244,8 +435,9 @@ window.restorePosition = function(offset, percent){
     window.updateCharsPerScreen();
     return 0;
   }
+
   relayout();
-  var page = 0;
+  var page = -1;
   if (offset >= 0) {
     try {
       var walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT, null, false);
@@ -254,68 +446,134 @@ window.restorePosition = function(offset, percent){
         if (acc + n.nodeValue.length >= offset) { node = n; break; }
         acc += n.nodeValue.length;
       }
-      if (node) {
-        var localOff = Math.max(0, Math.min(offset - acc, node.nodeValue.length));
+      if (node && node.nodeValue.length > 0) {
+        var localOff = Math.max(0, Math.min(offset - acc, node.nodeValue.length - 1));
         var range = document.createRange();
         range.setStart(node, localOff);
-        range.setEnd(node, localOff);
+        range.setEnd(node, Math.min(localOff + 1, node.nodeValue.length));
         var prevT = pager.style.transform;
         var prevTr = pager.style.transition;
-        pager.style.transition = 'none';
-        pager.style.transform = 'translateX(0)';
+        applyTransform(pager, 0, 0, false);
         var rect = range.getBoundingClientRect();
         pager.style.transform = prevT;
+        pager.style.webkitTransform = prevT;
         pager.style.transition = prevTr;
-        page = Math.floor((rect.left - window.__marginPx) / window.innerWidth + 0.001);
+        if (rect && (rect.width > 0 || rect.height > 0)) {
+          if (window.__vPaged) {
+            page = Math.floor(Math.max(0, rect.top - mg.mt) / window.__vStep + 0.001);
+          } else {
+            page = Math.floor((rect.left - mg.m) / sz.w + 0.001);
+          }
+        }
       }
     } catch(e) {}
   }
-  if (page <= 0 && percent > 0) {
-    page = Math.round((window.__totalPages - 1) * percent / 100);
+  if (page < 0) {
+    page = percent > 0 ? Math.round((window.__totalPages - 1) * percent / 100) : 0;
   }
   page = Math.max(0, Math.min(page, window.__totalPages - 1));
   goTo(page, true);
   return page;
 };
+
+/** 同步一次性初始化全部排版与主题配置（onPageFinished 调用，绝不触发 capture/restore 竞态） */
+window.initConfig = function(cfg){
+  if (!cfg) return;
+  var pager = pagerEl();
+  if (!pager) return;
+  if (typeof cfg.fontPx === 'number') pager.style.fontSize = cfg.fontPx + 'px';
+  if (typeof cfg.lineHeight === 'number') pager.style.lineHeight = cfg.lineHeight;
+  if (typeof cfg.marginPx === 'number') window.__marginPx = cfg.marginPx;
+  if (typeof cfg.marginTopPx === 'number') {
+    window.__marginTopPx = cfg.marginTopPx;
+    window.__marginYPx = cfg.marginTopPx;
+  }
+  if (typeof cfg.marginBottomPx === 'number') window.__marginBottomPx = cfg.marginBottomPx;
+  if (typeof cfg.instant === 'boolean') window.__instant = cfg.instant;
+  if (typeof cfg.twoColumn === 'boolean') window.__twoColumn = cfg.twoColumn;
+  if (typeof cfg.pdfMode === 'boolean') {
+    window.__pdfMode = cfg.pdfMode;
+    document.documentElement.classList.toggle('wr-pdf', cfg.pdfMode);
+  }
+  if (typeof cfg.scrollMode === 'boolean') {
+    window.__scrollMode = cfg.scrollMode;
+    document.documentElement.classList.toggle('wr-scroll', cfg.scrollMode);
+    if (!cfg.scrollMode) window.stopAutoScroll();
+    else clearPagerColumnInline(pager);
+  }
+  if (cfg.bg) window.__themeBg = cfg.bg;
+  if (cfg.fg) {
+    window.__themeFg = cfg.fg;
+    pager.style.color = cfg.fg;
+  }
+  var st = document.getElementById('wr-font');
+  if (!st) { st = document.createElement('style'); st.id = 'wr-font'; document.head.appendChild(st); }
+  var css = '';
+  if (cfg.fontFamily) css += '#pager, #pager *{font-family:' + cfg.fontFamily + ' !important;}';
+  if (cfg.bold) css += '#pager, #pager *{font-weight:700 !important;}';
+  st.textContent = css;
+  pager.style.fontFamily = cfg.fontFamily || '';
+
+  applyShellOverride();
+  if (!window.__scrollMode) {
+    relayout();
+  } else {
+    pager.style.paddingLeft = window.__marginPx + 'px';
+    pager.style.paddingRight = window.__marginPx + 'px';
+    pager.style.paddingTop = window.__marginTopPx + 'px';
+    pager.style.paddingBottom = window.__marginBottomPx + 'px';
+  }
+  window.__configReady = true;
+};
+
 window.setZoom = function(fontPx, offset, percent){
-  pagerEl().style.fontSize = fontPx + 'px';
+  var pager = pagerEl();
+  if (!pager) return;
+  pager.style.fontSize = fontPx + 'px';
   requestAnimationFrame(function(){ requestAnimationFrame(function(){
     restorePosition(offset, percent);
     window.updateCharsPerScreen();
+    notifyLayoutChanged();
   }); });
 };
 window.setFontFamily = function(family, bold, offset, percent){
+  var pager = pagerEl();
+  if (!pager) return;
   var st = document.getElementById('wr-font');
   if (!st) { st = document.createElement('style'); st.id = 'wr-font'; document.head.appendChild(st); }
   var css = '';
   if (family) css += '#pager, #pager *{font-family:' + family + ' !important;}';
   if (bold) css += '#pager, #pager *{font-weight:700 !important;}';
   st.textContent = css;
-  pagerEl().style.fontFamily = family || '';
+  pager.style.fontFamily = family || '';
   requestAnimationFrame(function(){ requestAnimationFrame(function(){
     restorePosition(offset, percent);
     window.updateCharsPerScreen();
+    notifyLayoutChanged();
   }); });
 };
 window.setLayoutPrefs = function(lhRatio, marginPx, marginTopPx, marginBottomPx, instant, offset, percent){
   var pager = pagerEl();
+  if (!pager) return;
   pager.style.lineHeight = lhRatio;
   window.__marginPx = marginPx;
   window.__marginTopPx = marginTopPx;
   window.__marginBottomPx = marginBottomPx;
   window.__marginYPx = marginTopPx;
-  pager.style.paddingLeft = marginPx + 'px';
-  pager.style.paddingRight = marginPx + 'px';
-  pager.style.paddingTop = marginTopPx + 'px';
-  pager.style.paddingBottom = marginBottomPx + 'px';
+  pager.style.setProperty('padding-left', marginPx + 'px', 'important');
+  pager.style.setProperty('padding-right', marginPx + 'px', 'important');
+  pager.style.setProperty('padding-top', marginTopPx + 'px', 'important');
+  pager.style.setProperty('padding-bottom', marginBottomPx + 'px', 'important');
   window.__instant = instant;
   requestAnimationFrame(function(){ requestAnimationFrame(function(){
     restorePosition(offset, percent);
     window.updateCharsPerScreen();
+    notifyLayoutChanged();
   }); });
 };
 window.setTheme = function(bg, fg){
   window.__themeBg = bg;
+  window.__themeFg = fg;
   applyShellOverride();
   var pager = pagerEl();
   if (pager) {
@@ -328,19 +586,23 @@ window.updateCharsPerScreen = function(){
   if (!p) return;
   var t = (p.innerText || '').length;
   var h = p.scrollHeight || 1;
-  window.__charsPerScreen = Math.max(1, t * window.innerHeight / h);
+  var vh = viewportSize().h || 1;
+  window.__charsPerScreen = Math.max(1, t * vh / h);
 };
 window.setTwoColumn = function(on, offset, percent){
   window.__twoColumn = !!on;
+  if (window.__scrollMode) return;
   relayout();
   if (offset >= 0 || percent > 0) restorePosition(offset, percent);
   else goTo(window.__page || 0, true);
+  notifyLayoutChanged();
 };
 window.setPdfMode = function(on){
   window.__pdfMode = !!on;
   document.documentElement.classList.toggle('wr-pdf', !!on);
   applyShellOverride();
 };
+
 /* ---------- 朗读当前句高亮 ---------- */
 window.__ttsCursor = 0;
 window.__ttsHl = null;
@@ -350,7 +612,7 @@ window.clearTtsHighlight = function(){
     var p = hl.parentNode;
     while (hl.firstChild) p.insertBefore(hl.firstChild, hl);
     p.removeChild(hl);
-    p.normalize();
+    try { p.normalize(); } catch(e) {}
   }
   window.__ttsHl = null;
 };
@@ -358,14 +620,14 @@ window.resetTtsHighlight = function(){
   window.clearTtsHighlight();
   window.__ttsCursor = 0;
 };
-/* 构建与 textFromOffset 完全一致的“文本 + 字符→(节点,偏移)”映射，用于精确定位高亮 */
 window.__ttsBuildMap = function(){
   var pager = pagerEl();
   var walker = document.createTreeWalker(pager, NodeFilter.SHOW_TEXT, null, false);
   var text = '', map = [], n;
   while ((n = walker.nextNode())) {
-    var len = n.nodeValue.length;var el = n.parentElement;
-    if (el && el.closest && el.closest('p.ft, div.ft, sup.wr-note')) continue;
+    var len = n.nodeValue.length;
+    var el = n.parentElement;
+    if (el && matchesClosest(el, 'p.ft, div.ft, sup.wr-note')) continue;
     for (var i = 0; i < len; i++) { text += n.nodeValue.charAt(i); map.push([n, i]); }
     var p = n.parentNode;
     if (p && /^(P|DIV|H1|H2|H3|H4|LI|BLOCKQUOTE|BR)$/.test(p.nodeName)) {
@@ -378,6 +640,8 @@ window.highlightTts = function(chunk){
   window.clearTtsHighlight();
   if (!chunk) return;
   try {
+    var pager = pagerEl();
+    if (!pager) return;
     var built = window.__ttsBuildMap();
     var text = built.text, map = built.map;
     var idx = text.indexOf(chunk, window.__ttsCursor || 0);
@@ -400,25 +664,64 @@ window.highlightTts = function(chunk){
       range.insertNode(span);
     }
     window.__ttsHl = span;
-    var r = span.getBoundingClientRect();
-    if (r.top < 8 || r.bottom > window.innerHeight - 8) {
-      span.scrollIntoView({ block: 'center' });
+    var sz = viewportSize();
+    if (window.__scrollMode) {
+      var rs = span.getBoundingClientRect();
+      if (rs.top < 8 || rs.bottom > sz.h - 8) {
+        try { span.scrollIntoView({ block: 'center' }); }
+        catch(e3) { try { span.scrollIntoView(true); } catch(e4) {} }
+      }
+    } else {
+      relayout();
+      var mg = effectiveMargins(sz.w, sz.h);
+      var prevT = pager.style.transform;
+      var prevTr = pager.style.transition;
+      applyTransform(pager, 0, 0, false);
+      var r = span.getBoundingClientRect();
+      pager.style.transform = prevT;
+      pager.style.webkitTransform = prevT;
+      pager.style.transition = prevTr;
+      var targetPage = window.__page;
+      if (window.__vPaged) {
+        targetPage = Math.floor(Math.max(0, r.top - mg.mt) / window.__vStep + 0.001);
+      } else {
+        targetPage = Math.floor((r.left - mg.m) / sz.w + 0.001);
+      }
+      targetPage = Math.max(0, Math.min(targetPage, window.__totalPages - 1));
+      if (targetPage !== window.__page) {
+        goTo(targetPage, false);
+        notifyLayoutChanged();
+      } else if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
     }
   } catch (e) {}
 };
+
 window.setScrollMode = function(on){
   window.__scrollMode = !!on;
   document.documentElement.classList.toggle('wr-scroll', !!on);
+  var pager = pagerEl();
   if (!on) window.stopAutoScroll();
+  if (on && pager) {
+    clearPagerColumnInline(pager);
+    pager.style.setProperty('padding-left', window.__marginPx + 'px', 'important');
+    pager.style.setProperty('padding-right', window.__marginPx + 'px', 'important');
+    pager.style.setProperty('padding-top', window.__marginTopPx + 'px', 'important');
+    pager.style.setProperty('padding-bottom', window.__marginBottomPx + 'px', 'important');
+  }
   applyShellOverride();
   if (!on) {
-    relayout();
-    goTo(window.__page || 0, true);
+    if (window.__hasContent) {
+      relayout();
+      goTo(window.__page || 0, true);
+    }
   } else {
     window.scrollTo(0, 0);
     window.updateCharsPerScreen();
   }
 };
+
 window.startAutoScroll = function(basePx, targetCps, adaptive){
   window.stopAutoScroll();
   if (!window.__scrollMode) return;
@@ -426,23 +729,24 @@ window.startAutoScroll = function(basePx, targetCps, adaptive){
   window.__autoCps = targetCps;
   window.__autoAdaptive = !!adaptive;
   window.updateCharsPerScreen();
-  var maxStart = document.body.scrollHeight - window.innerHeight;
+  var maxStart = document.body.scrollHeight - viewportSize().h;
   if (maxStart <= 2) {
     try { AndroidBridge.onScrollChapterEnd(); } catch(e){}
     return;
   }
-  var last = performance.now();
+  var last = (window.performance && performance.now) ? performance.now() : Date.now();
   var acc = 0;
   var lastCalc = 0;
   var px = basePx;
   function step(t){
     if (!window.__scrollMode || !window.__autoBasePx) return;
-    var dt = Math.min(0.1, (t - last) / 1000);
-    last = t;
+    var now = (typeof t === 'number') ? t : ((window.performance && performance.now) ? performance.now() : Date.now());
+    var dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
     if (window.__autoAdaptive) {
-      if (t - lastCalc > 800) {
-        lastCalc = t;
-        px = window.__autoCps / Math.max(1, window.__charsPerScreen) * window.innerHeight;
+      if (now - lastCalc > 800) {
+        lastCalc = now;
+        px = window.__autoCps / Math.max(1, window.__charsPerScreen) * (viewportSize().h || 720);
       }
     } else {
       px = window.__autoBasePx;
@@ -453,7 +757,7 @@ window.startAutoScroll = function(basePx, targetCps, adaptive){
       acc -= d;
       window.scrollBy(0, d);
     }
-    var max = document.body.scrollHeight - window.innerHeight;
+    var max = document.body.scrollHeight - viewportSize().h;
     if (max > 0 && window.scrollY >= max - 2) {
       window.stopAutoScroll();
       try { AndroidBridge.onScrollChapterEnd(); } catch(e){}
@@ -467,10 +771,10 @@ window.stopAutoScroll = function(){
   if (window.__autoRaf) { cancelAnimationFrame(window.__autoRaf); window.__autoRaf = 0; }
 };
 window.scrollPage = function(dir){
-  window.scrollBy(0, dir * window.innerHeight * 0.85);
+  window.scrollBy(0, dir * (viewportSize().h || 720) * 0.85);
 };
 window.scrollPageSmooth = function(dir, ratio){
-  var step = window.innerHeight * (ratio || 0.9);
+  var step = (viewportSize().h || 720) * (ratio || 0.9);
   try {
     window.scrollBy({top: dir * step, left: 0, behavior: 'smooth'});
   } catch(e) {
@@ -478,14 +782,15 @@ window.scrollPageSmooth = function(dir, ratio){
   }
 };
 window.atScrollBottom = function(){
-  return window.scrollY + window.innerHeight >= document.body.scrollHeight - 6;
+  return window.scrollY + (viewportSize().h || 720) >= document.body.scrollHeight - 6;
 };
 window.atScrollTop = function(){
   return window.scrollY <= 3;
 };
 window.scrollPageInfo = function(ratio){
-  var step = Math.max(1, window.innerHeight * (ratio || 0.9));
-  var max = Math.max(0, document.body.scrollHeight - window.innerHeight);
+  var vh = viewportSize().h || 720;
+  var step = Math.max(1, vh * (ratio || 0.9));
+  var max = Math.max(0, document.body.scrollHeight - vh);
   var total = Math.max(1, Math.ceil(max / step) + 1);
   var page = Math.min(total, Math.floor(window.scrollY / step) + 1);
   return page + ',' + total;
@@ -497,42 +802,62 @@ window.scrollLines = function(dir, lines){
   window.scrollBy(0, dir * lines * lh);
 };
 window.scrollPercent = function(){
-  var max = Math.max(0, document.body.scrollHeight - window.innerHeight);
-  return max > 0 ? Math.min(100, window.scrollY * 100 / max) : 0;
+  var max = Math.max(0, document.body.scrollHeight - (viewportSize().h || 720));
+  return max > 0 ? Math.min(100, Math.max(0, window.scrollY * 100 / max)) : 0;
 };
-window.loadChapterContent = function(bodyHtml, styleHtml){
+
+window.loadChapterContent = function(bodyHtml, styleHtml, seq){
   window.__rawBody = bodyHtml;
   window.__rawStyle = styleHtml;
-  renderCurrent();
+  window.__renderSeq = (typeof seq === 'number') ? seq : (window.__renderSeq + 1);
+  renderCurrent(window.__renderSeq);
 };
-function renderCurrent(){
+
+function renderCurrent(seq){
   var pager = pagerEl();
+  if (!pager) return;
+  if (window.__imgTimeout) { clearTimeout(window.__imgTimeout); window.__imgTimeout = 0; }
+  if (window.__imgRelayoutTimer) { clearTimeout(window.__imgRelayoutTimer); window.__imgRelayoutTimer = 0; }
+  window.stopAutoScroll();
   pager.style.visibility = 'hidden';
   var style = document.getElementById('chapter-style');
   if (!style) { style = document.createElement('style'); style.id = 'chapter-style'; document.head.appendChild(style); }
   style.textContent = window.__rawStyle || '';
   pager.innerHTML = window.__rawBody || '';
   resolveAssets(pager);
-  extractNotes(pager);
+  extractNotes(pager, seq);
   applyShellOverride();
   window.__page = 0;
+  window.__hasContent = true;
   try { if (window.resetTtsHighlight) window.resetTtsHighlight(); } catch(e){}
   requestAnimationFrame(function(){ requestAnimationFrame(function(){
+    if (seq !== window.__renderSeq) return;
     if (window.__scrollMode) {
       window.scrollTo(0, 0);
       window.updateCharsPerScreen();
       window.__totalPages = 1;
       pager.style.visibility = 'visible';
-      try { AndroidBridge.onRendered(1); } catch(e){}
+      try { AndroidBridge.onRendered(1, seq); } catch(e){}
       return;
     }
     goTo(0, true);
     pager.style.visibility = 'visible';
-    try { AndroidBridge.onRendered(window.__totalPages); } catch(e){}
+    try { AndroidBridge.onRendered(window.__totalPages, seq); } catch(e){}
   });});
 }
+
+function scheduleImgRelayout(seq){
+  if (window.__imgRelayoutTimer) clearTimeout(window.__imgRelayoutTimer);
+  window.__imgRelayoutTimer = setTimeout(function(){
+    if (seq !== window.__renderSeq || window.__scrollMode) return;
+    relayout();
+    goTo(window.__page, true);
+    notifyLayoutChanged();
+  }, 150);
+}
+
 /** 提取脚注：① img.qqreader-footnote（行内图片注释）② a.fr + p.ft（章尾锚点注释） */
-function extractNotes(root){
+function extractNotes(root, seq){
   var imgs = root.querySelectorAll('img');
   var n = 0;
   for (var i = 0; i < imgs.length; i++) {
@@ -546,13 +871,13 @@ function extractNotes(root){
       var sup = document.createElement('sup');
       sup.className = 'wr-note';
       sup.textContent = '' + n;
-      im.parentNode.replaceChild(sup, im);
+      if (im.parentNode) im.parentNode.replaceChild(sup, im);
     } else {
       im.addEventListener('error', function(){ this.style.display = 'none'; });
+      im.addEventListener('load', function(){ scheduleImgRelayout(seq); });
       if (im.complete && im.naturalWidth === 0) im.style.display = 'none';
     }
   }
-  // 章尾注释块：隐藏，正文内锚点换成上标数字
   var fts = root.querySelectorAll('p.ft, div.ft');
   for (var f = 0; f < fts.length; f++) {
     var ft = fts[f];
@@ -569,11 +894,10 @@ function extractNotes(root){
     var s2 = document.createElement('sup');
     s2.className = 'wr-note';
     s2.textContent = '' + t;
-    fr.parentNode.replaceChild(s2, fr);
+    if (fr.parentNode) fr.parentNode.replaceChild(s2, fr);
   }
-  // 兜底：1.5 秒后仍未加载成功的图片一律隐藏；
-  // 若整章既无文字也无可用图片，显示提示而不是留白屏
-  setTimeout(function(){
+  window.__imgTimeout = setTimeout(function(){
+    if (seq !== window.__renderSeq) return;
     var rest = root.querySelectorAll('img');
     var hasVisibleImg = false;
     for (var k = 0; k < rest.length; k++) {
@@ -584,46 +908,85 @@ function extractNotes(root){
     if (!hasVisibleImg && (root.textContent || '').trim().length === 0) {
       root.innerHTML = '<p style="text-align:center;opacity:.6;margin-top:38vh;">本章为图片内容，加载失败</p>';
     }
-    if (!window.__scrollMode) goTo(window.__page, true);
+    if (!window.__scrollMode) {
+      goTo(window.__page, true);
+      notifyLayoutChanged();
+    }
   }, 1500);
 }
+
 function applyShellOverride(){
   var bg = window.__themeBg || '#161616';
   var de = document.documentElement;
   de.style.setProperty('background', bg, 'important');
+  de.style.setProperty('margin', '0', 'important');
+  de.style.setProperty('padding', '0', 'important');
   de.style.setProperty('width', '100%', 'important');
   var b = document.body;
-  b.style.setProperty('background', bg, 'important');
-  b.style.setProperty('margin', '0', 'important');
-  b.style.setProperty('padding', '0', 'important');
-  b.style.setProperty('width', '100%', 'important');
+  if (b) {
+    b.style.setProperty('background', bg, 'important');
+    b.style.setProperty('margin', '0', 'important');
+    b.style.setProperty('padding', '0', 'important');
+    b.style.setProperty('width', '100%', 'important');
+  }
+  var vp = viewportEl();
   var pager = pagerEl();
-  if (pager) pager.style.setProperty('background-color', bg, 'important');
-  // 章节自带 CSS 可能给内容容器铺白底：统一强制透明，跟随主题
+  if (pager) {
+    pager.style.setProperty('background-color', bg, 'important');
+    if (window.__themeFg) pager.style.color = window.__themeFg;
+  }
   var th = document.getElementById('wr-theme-bg');
   if (!th) { th = document.createElement('style'); th.id = 'wr-theme-bg'; document.head.appendChild(th); }
-  th.textContent = '#pager, #pager *:not(img){background-color:transparent !important;}';
+  th.textContent =
+    '#pager, #pager *:not(img):not(.wr-tts-hl){background-color:transparent !important;}' +
+    '#pager .wr-tts-hl{background-color:rgba(255,196,35,.42) !important;}';
   if (window.__scrollMode) {
     de.style.setProperty('overflow-y', 'auto', 'important');
     de.style.setProperty('overflow-x', 'hidden', 'important');
     de.style.setProperty('height', 'auto', 'important');
-    b.style.setProperty('overflow-y', 'visible', 'important');
-    b.style.setProperty('height', 'auto', 'important');
+    if (b) {
+      b.style.setProperty('overflow-y', 'visible', 'important');
+      b.style.setProperty('height', 'auto', 'important');
+    }
+    if (vp) {
+      vp.style.setProperty('position', 'static', 'important');
+      vp.style.setProperty('top', 'auto', 'important');
+      vp.style.setProperty('right', 'auto', 'important');
+      vp.style.setProperty('bottom', 'auto', 'important');
+      vp.style.setProperty('left', 'auto', 'important');
+      vp.style.setProperty('width', 'auto', 'important');
+      vp.style.setProperty('height', 'auto', 'important');
+      vp.style.setProperty('overflow', 'visible', 'important');
+    }
   } else {
     de.style.setProperty('overflow', 'hidden', 'important');
     de.style.setProperty('height', '100%', 'important');
-    b.style.setProperty('overflow', 'hidden', 'important');
-    b.style.setProperty('height', '100%', 'important');
-    // 锁定滚动：任何横向溢出都不允许滚动页面（否则 fixed 定位的视口会整体偏移）
+    if (b) {
+      b.style.setProperty('overflow', 'hidden', 'important');
+      b.style.setProperty('height', '100%', 'important');
+    }
+    if (vp) {
+      vp.style.setProperty('position', 'fixed', 'important');
+      vp.style.setProperty('top', '0', 'important');
+      vp.style.setProperty('right', '0', 'important');
+      vp.style.setProperty('bottom', '0', 'important');
+      vp.style.setProperty('left', '0', 'important');
+      vp.style.setProperty('width', '100%', 'important');
+      vp.style.setProperty('height', '100%', 'important');
+      vp.style.setProperty('overflow', 'hidden', 'important');
+    }
     window.scrollTo(0, 0);
   }
 }
+
 function resolveAssets(root){
   var base = 'https://res.weread.qq.com/wrepub/';
   var tags = root.querySelectorAll('img');
   for (var i = 0; i < tags.length; i++) fixSrc(tags[i], base);
   var links = root.querySelectorAll('link[href]');
-  for (var i = 0; i < links.length; i++) { links[i].parentNode.removeChild(links[i]); }
+  for (var i = 0; i < links.length; i++) {
+    if (links[i].parentNode) links[i].parentNode.removeChild(links[i]);
+  }
 }
 function fixSrc(el, base){
   var src = el.getAttribute('src') || '';
@@ -631,6 +994,21 @@ function fixSrc(el, base){
   if (src.indexOf('/') === 0) { el.setAttribute('src', 'https://weread.qq.com' + src); return; }
   el.setAttribute('src', base + src.split('/').pop());
 }
+
+window.addEventListener('resize', function(){
+  if (window.__resizeTimer) clearTimeout(window.__resizeTimer);
+  window.__resizeTimer = setTimeout(function(){
+    if (!window.__hasContent || window.__scrollMode) return;
+    var pos = (window.capturePosition() || '-1,0').split(',');
+    var off = parseInt(pos[0], 10);
+    var pct = parseFloat(pos[1]);
+    if (isNaN(off)) off = -1;
+    if (isNaN(pct)) pct = 0;
+    relayout();
+    window.restorePosition(off, pct);
+    notifyLayoutChanged();
+  }, 120);
+});
 </script>
 </head><body>
 <div id='viewport'><div id='pager'></div></div>
@@ -638,7 +1016,11 @@ function fixSrc(el, base){
 """.trimIndent()
     }
 
-    private val webView: WebView
+    private val contentWrap: FrameLayout
+    private var webView: WebView
+    private var webViewAttached = true
+    private var webViewRenderCrashes = 0
+
     private val topBar: FrameLayout
     private val topBarHint: TextView
     private val titleText: TextView
@@ -659,13 +1041,14 @@ function fixSrc(el, base){
     private val notesScroll: ScrollView
     private var notes: List<Pair<Int, String>> = emptyList()
     private val loadingText: TextView
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var chapters: List<Chapter> = emptyList()
     private var currentChapterIdx = 0
+    private var hasLoadedAnyChapter = false
     private var contentFormat = "epub"
     private var pageLoaded = false
-    private var pendingContent: Pair<String, String>? = null
+    private var pendingContent: Triple<String, String, Int>? = null
 
     private var loadSeq = 0
     fun currentLoadSeq(): Int = loadSeq
@@ -685,7 +1068,16 @@ function fixSrc(el, base){
     private var lastPercent = 0f
     private var lastLocalSaveAt = 0L
 
-    /** 目录快速跳跃模式（长按方向键触发，每次 100 章） */
+    /** 章节与翻页加载锁，杜绝连续按键基于旧 DOM 误跳章 */
+    private var chapterLoading = false
+    private var pageTurnInFlight = false
+    private var lastPageTurnAt = 0L
+
+    /** 遥控器按键状态机（方向键 & 中心键独立维护） */
+    private val dirKeyController = RemoteKeyController()
+    private val centerKeyController = RemoteKeyController()
+
+    /** 目录快速跳跃模式 */
     private var catalogFastMode = false
     private var catalogHoldAt = 0L
     private var catalogFastLastAt = 0L
@@ -693,38 +1085,53 @@ function fixSrc(el, base){
     /** 四角信息的时钟 */
     private val clockRunnable = object : Runnable {
         override fun run() {
+            if (released) return
             refreshHud()
             mainHandler.postDelayed(this, 30_000)
         }
     }
 
-    /** 定期保存本地进度（防止进程被系统回收/语音进程崩溃时丢位置） */
+    /** 定期保存本地进度（防止进程被系统回收时丢位置） */
     private val autoSaveRunnable = object : Runnable {
         override fun run() {
-            if (currentChapter() != null) {
+            if (released) return
+            if (hasLoadedAnyChapter && currentChapter() != null) {
                 saveLocalPosition(force = true)
             }
             mainHandler.postDelayed(this, 20_000)
         }
     }
 
-    /** 顶栏显示时刻：用于双击返回判定 */
+    /** 顶栏显示时刻 */
     private var topBarShownAt = 0L
 
-    /** 长按跳章防重复 */
-    private var longPressFired = false
-
-    /** 顶栏三个按钮，用于循环移焦点 */
+    /** 顶栏按钮，用于循环移焦点 */
     private var topBarFocusables: List<TextView> = emptyList()
     private var ttsButton: TextView? = null
     private lateinit var ttsStatus: TextView
     private var ttsAudioStarted = false
     private val ttsWatchdog = object : Runnable {
         override fun run() {
+            if (released) return
             if (ttsReading && !ttsAudioStarted) {
                 stopTts()
-                activity.showToast("语音合成超时，请检查模型或设备性能")
+                activity.showToast("语音合成超时，请检查网络或稍后重试")
             }
+        }
+    }
+
+    private fun resetKeyControllers() {
+        dirKeyController.reset()
+        centerKeyController.reset()
+    }
+
+    private fun evalJs(js: String, cb: ((String?) -> Unit)? = null) {
+        if (released || !webViewAttached) return
+        try {
+            webView.evaluateJavascript(js) { raw ->
+                if (!released) cb?.invoke(raw)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -739,22 +1146,49 @@ function fixSrc(el, base){
         list[next].requestFocus()
     }
 
-    /** 顶栏按钮点击后，吞掉这一次按键的 UP，避免漏进阅读页逻辑触发长按 */
-    private var swallowNextUp = false
+    /** 根据当前可见浮层恢复正确焦点 */
+    fun restoreFocus() {
+        if (released) return
+        when {
+            notesDetail.visibility == VISIBLE -> notesScroll.requestFocus()
+            notesOverlay.visibility == VISIBLE -> notesList.requestFocus()
+            catalogOverlay.visibility == VISIBLE -> catalogList.requestFocus()
+            topBar.visibility == VISIBLE -> {
+                val f = topBar.findFocus()
+                if (f != null) f.requestFocus() else topBarFocusables.firstOrNull()?.requestFocus()
+            }
+            else -> webView.requestFocus()
+        }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            resetKeyControllers()
+            catalogHoldAt = 0L
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        resetKeyControllers()
+        catalogHoldAt = 0L
+        super.onDetachedFromWindow()
+    }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (released) return false
         val action = event.action
         if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return true
-        if (swallowNextUp && action == KeyEvent.ACTION_UP) {
-            swallowNextUp = false
-            return true
-        }
 
         if (notesOverlay.visibility == VISIBLE) {
             if (action == KeyEvent.ACTION_DOWN) {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK) { dismissNotes(); return true }
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    resetKeyControllers()
+                    dirKeyController.swallowNextUp(event.keyCode)
+                    dismissNotes()
+                    return true
+                }
                 if (notesDetail.visibility == VISIBLE) {
-                    // 注释详情：上下键翻动文本
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_DPAD_UP -> {
                             notesScroll.smoothScrollBy(0, -notesScrollStep()); return true
@@ -768,9 +1202,16 @@ function fixSrc(el, base){
             }
             return super.dispatchKeyEvent(event)
         }
+
         if (catalogOverlay.visibility == VISIBLE) {
             if (event.keyCode == KeyEvent.KEYCODE_BACK && action == KeyEvent.ACTION_DOWN) {
-                if (catalogFastMode) exitCatalogFastMode() else toggleCatalog(false)
+                resetKeyControllers()
+                if (catalogFastMode) {
+                    exitCatalogFastMode()
+                } else {
+                    dirKeyController.swallowNextUp(event.keyCode)
+                    toggleCatalog(false)
+                }
                 return true
             }
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP || event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
@@ -783,10 +1224,12 @@ function fixSrc(el, base){
             }
             return super.dispatchKeyEvent(event)
         }
+
         if (topBar.visibility == VISIBLE) {
             if (action == KeyEvent.ACTION_UP) return true
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK -> {
+                    resetKeyControllers()
                     if (Theme.backKeyExits(activity)) {
                         exitReader()
                     } else {
@@ -794,7 +1237,11 @@ function fixSrc(el, base){
                     }
                     return true
                 }
-                // 顶栏内自行循环移动焦点，避免焦点逃逸到 WebView 导致按键失控
+                KeyEvent.KEYCODE_MENU -> {
+                    resetKeyControllers()
+                    activity.showThemePanel()
+                    return true
+                }
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP -> {
                     moveTopBarFocus(-1); return true
                 }
@@ -803,7 +1250,8 @@ function fixSrc(el, base){
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                     val f = topBar.findFocus()
-                    swallowNextUp = true
+                    resetKeyControllers()
+                    centerKeyController.swallowNextUp(event.keyCode)
                     if (f is TextView) f.performClick() else hideTopBar()
                     return true
                 }
@@ -811,44 +1259,36 @@ function fixSrc(el, base){
             return super.dispatchKeyEvent(event)
         }
 
-        val now = System.currentTimeMillis()
-        val vertical = Theme.verticalPaging(activity)
-        val isNext = event.keyCode in (if (vertical) intArrayOf(KeyEvent.KEYCODE_DPAD_DOWN) else intArrayOf(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN))
-        val isPrev = event.keyCode in (if (vertical) intArrayOf(KeyEvent.KEYCODE_DPAD_UP) else intArrayOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP))
-        val isCenter = event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER
-
-        // ---------- 中心键：短按看目录，长按看注释 ----------
-        if (isCenter) {
-            if (action == KeyEvent.ACTION_DOWN) {
-                if (!centerKeyDown) {
-                    centerKeyDown = true
-                    centerDownAt = now
-                    centerHold = 1
-                    longPressFired = false
-                } else {
-                    centerHold++
-                }
-                if (centerHold >= 5 && !longPressFired) {
-                    longPressFired = true
-                    requestNotes()
-                    resetTap()
+        // ---------- 主阅读区快捷键 ----------
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MENU -> {
+                if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    resetKeyControllers()
+                    activity.showThemePanel()
                 }
                 return true
             }
-            centerKeyDown = false
-            if (longPressFired) return true
-            val dur = now - centerDownAt
-            val rapid = registerTap("center", now)
-            if (dur >= 600 || rapid >= 5) {
-                requestNotes()
-                resetTap()
-            } else {
-                toggleCatalog(true)
+            KeyEvent.KEYCODE_BACK -> {
+                if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    resetKeyControllers()
+                    topBarShownAt = SystemClock.uptimeMillis()
+                    showTopBar()
+                }
+                return true
             }
-            return true
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                when (centerKeyController.onKeyEvent(event, longPressEnabled = true)) {
+                    is RemoteKeyController.Action.ShortTap -> toggleCatalog(true)
+                    is RemoteKeyController.Action.LongPress -> requestNotes()
+                    else -> Unit
+                }
+                return true
+            }
         }
 
-        // ---------- 连续滚动模式：短按滚动若干行，长按跳上/下一章 ----------
+        val jumpMode = Theme.longPressJump(activity)
+
+        // ---------- 连续滚动模式 ----------
         if (isScrollLayout()) {
             val down = event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                 event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
@@ -856,153 +1296,63 @@ function fixSrc(el, base){
                 event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT
             if (down || up) {
                 val dir = if (down) 1 else -1
-                if (action == KeyEvent.ACTION_DOWN) {
-                    if (!dirKeyDown) {
-                        dirKeyDown = true
-                        dirDownAt = now
-                        dirHold = 1
-                        longPressFired = false
-                    } else {
-                        dirHold++
-                    }
-                    if ((dirHold >= 5 && now - dirDownAt >= 550) && !longPressFired) {
-                        longPressFired = true
-                        stopAutoScroll()
-                        if (Theme.autoNextChapter(activity)) {
-                            jumpChapter(dir)
+                when (dirKeyController.onKeyEvent(event, longPressEnabled = jumpMode)) {
+                    is RemoteKeyController.Action.ShortTap -> {
+                        if (isPdfPaged() && !Theme.autoScroll(activity)) {
+                            handlePdfPageTurn(dir, allowChapterJump = true)
                         } else {
-                            activity.showToast("长按跳章已关闭")
+                            val lines = Theme.scrollKeyLines(activity)
+                            evalJs("window.scrollLines($dir, $lines)")
+                            mainHandler.postDelayed({ if (!released) refreshHud() }, 300)
                         }
-                        resetTap()
                     }
-                    return true
-                }
-                dirKeyDown = false
-                if (longPressFired) return true
-                if (now - dirDownAt < 600) {
-                    if (isPdfPaged() && !Theme.autoScroll(activity)) {
-                        handlePdfPageTurn(dir)
-                    } else {
-                        val lines = Theme.scrollKeyLines(activity)
-                        webView.evaluateJavascript("window.scrollLines($dir, $lines)", null)
-                        mainHandler.postDelayed({ refreshHud() }, 300)
+                    is RemoteKeyController.Action.RepeatStep -> {
+                        if (isPdfPaged() && !Theme.autoScroll(activity)) {
+                            handlePdfPageTurn(dir, allowChapterJump = false)
+                        } else {
+                            val lines = Theme.scrollKeyLines(activity)
+                            evalJs("window.scrollLines($dir, $lines)")
+                            mainHandler.postDelayed({ if (!released) refreshHud() }, 300)
+                        }
                     }
-                } else if (Theme.autoNextChapter(activity)) {
-                    stopAutoScroll()
-                    jumpChapter(dir)
-                    resetTap()
+                    is RemoteKeyController.Action.LongPress -> {
+                        stopAutoScroll()
+                        jumpChapter(dir)
+                    }
+                    RemoteKeyController.Action.None -> Unit
                 }
                 return true
             }
+            return super.dispatchKeyEvent(event)
         }
 
-        // ---------- 方向键 ----------
-        if (!isNext && !isPrev) {
-            return when (event.keyCode) {
-                KeyEvent.KEYCODE_MENU -> { if (action == KeyEvent.ACTION_DOWN) activity.showThemePanel(); true }
-                KeyEvent.KEYCODE_BACK -> {
-                    if (action == KeyEvent.ACTION_DOWN) { topBarShownAt = now; showTopBar() }
-                    true
-                }
-                else -> super.dispatchKeyEvent(event)
-            }
-        }
+        // ---------- 分页模式方向键 ----------
+        val vertical = Theme.verticalPaging(activity)
+        val isNext = event.keyCode in (
+            if (vertical) intArrayOf(KeyEvent.KEYCODE_DPAD_DOWN)
+            else intArrayOf(KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_DOWN)
+            )
+        val isPrev = event.keyCode in (
+            if (vertical) intArrayOf(KeyEvent.KEYCODE_DPAD_UP)
+            else intArrayOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_UP)
+            )
+        if (!isNext && !isPrev) return super.dispatchKeyEvent(event)
 
         val dir = if (isNext) 1 else -1
-        val jumpMode = Theme.longPressJump(activity)
-        val keyName = if (isNext) "next" else "prev"
-
-        if (!jumpMode) {
-            // 连续快进模式：仅首次按下翻一页（忽略遥控器自动重复/连发，避免一次短按连翻多页甚至跨章）
-            if (action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                nextPageOrChapter(dir)
-            }
-            return true
-        }
-
-        if (action == KeyEvent.ACTION_DOWN) {
-            // 关键：用"上一个 DOWN 后有没有等到 UP"判断是否仍按着。
-            // 部分遥控器长按会连发 repeatCount=0 的 DOWN（中间无 UP），
-            // 不能靠时间戳（会被不断刷新），只能靠这个状态。
-            if (!dirKeyDown) {
-                dirKeyDown = true
-                dirDownAt = now
-                dirHold = 1
-                longPressFired = false
-            } else {
-                dirHold++
-            }
-            // 跳章需同时满足：连发次数足够 + 真实按住时长足够，
-            // 避免某些电视（如雷鸟）短按就爆发多次 DOWN 被误判为长按
-            return when {
-                dirHold >= 5 && now - dirDownAt >= 550 -> {
-                    if (!longPressFired) {
-                        longPressFired = true
-                        if (Theme.autoNextChapter(activity)) {
-                            jumpChapter(dir)
-                        } else {
-                            activity.showToast("长按跳章已关闭")
-                        }
-                        resetTap()
-                    }
-                    true
-                }
-                else -> true
-            }
-        }
-
-        dirKeyDown = false
-        if (longPressFired) return true
-        val dur = now - dirDownAt
-        if (dur >= 600) {
-            // 真正的长按（按下后延时抬起）
-            if (Theme.autoNextChapter(activity)) {
-                jumpChapter(dir)
-            } else {
-                activity.showToast("长按跳章已关闭")
-            }
-            resetTap()
-        } else {
-            nextPageOrChapter(dir)
+        when (dirKeyController.onKeyEvent(event, longPressEnabled = jumpMode)) {
+            is RemoteKeyController.Action.ShortTap -> nextPageOrChapter(dir)
+            is RemoteKeyController.Action.RepeatStep -> nextPageOnly(dir)
+            is RemoteKeyController.Action.LongPress -> jumpChapter(dir)
+            RemoteKeyController.Action.None -> Unit
         }
         return true
-    }
-
-    /** 按下状态（用于识别"长按连发 DOWN"的遥控器） */
-    private var dirKeyDown = false
-    private var dirHold = 0
-    private var centerKeyDown = false
-    private var centerHold = 0
-
-    /** 中心键/方向键按下时刻 */
-    private var centerDownAt = 0L
-    private var dirDownAt = 0L
-
-    /** 快速连按统计：同键 500ms 内的连续抬起计数 */
-    private var tapKeyName = ""
-    private var tapCount = 0
-    private var tapLastAt = 0L
-
-    private fun registerTap(name: String, now: Long): Int {
-        if (name == tapKeyName && now - tapLastAt < 400) {
-            tapCount++
-        } else {
-            tapKeyName = name
-            tapCount = 1
-        }
-        tapLastAt = now
-        return tapCount
-    }
-
-    private fun resetTap() {
-        tapCount = 0
-        tapKeyName = ""
-        tapLastAt = 0L
     }
 
     init {
         val bg = Theme.bgColor(activity)
         setBackgroundColor(bg)
+        isFocusable = true
+        isFocusableInTouchMode = true
         val barFg = Theme.fgColor(bg)
 
         // ---- 顶栏（浮层，不挤压正文）----
@@ -1025,7 +1375,8 @@ function fixSrc(el, base){
             barButton("滚动", barFg) { toggleAutoScroll() },
             barButton("设置", barFg) { activity.showThemePanel() },
         )
-        ttsButton = topBarButtons[3]
+        // 修复索引：0=返回书架, 1=注释, 2=朗读, 3=滚动, 4=设置
+        ttsButton = topBarButtons[2]
         val btnRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1053,55 +1404,7 @@ function fixSrc(el, base){
         }
 
         // ---- WebView ----
-        webView = WebView(activity).apply {
-            @SuppressLint("SetJavaScriptEnabled")
-            settings.javaScriptEnabled = true
-            setBackgroundColor(Color.TRANSPARENT)
-            addJavascriptInterface(Bridge(), "AndroidBridge")
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    pageLoaded = true
-                    applyZoom()
-                    applyLayoutPrefs()
-                    applyFont()
-                    applyColumns()
-                    webView.evaluateJavascript("window.setPdfMode(${isPdfMode()})", null)
-                    webView.evaluateJavascript("window.setScrollMode(${isScrollLayout()})", null)
-                    pendingContent?.let { (b, s) -> deliver(b, s) }
-                }
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: android.webkit.WebResourceRequest?,
-                ): android.webkit.WebResourceResponse? {
-                    val u = request?.url?.toString() ?: return null
-                    if (!u.startsWith("https://wc-reader.local/fonts/")) return null
-                    val name = u.substringAfterLast('/')
-                    return try {
-                        val stream = activity.assets.open("fonts/$name")
-                        val mime = when {
-                            name.endsWith(".woff2") -> "font/woff2"
-                            name.endsWith(".woff") -> "font/woff"
-                            name.endsWith(".otf") -> "font/otf"
-                            else -> "font/ttf"
-                        }
-                        android.webkit.WebResourceResponse(
-                            mime, null, stream,
-                        ).apply {
-                            responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
-                        }
-                    } catch (e: Exception) {
-                        null
-                    }
-                }
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(message: android.webkit.ConsoleMessage?): Boolean {
-                    message?.let { android.util.Log.i("ReaderJS", it.message()) }
-                    return true
-                }
-            }
-        }
+        webView = createWebView()
 
         loadingText = TextView(activity).apply {
             text = "加载中..."
@@ -1111,7 +1414,7 @@ function fixSrc(el, base){
             visibility = GONE
         }
 
-        val contentWrap = FrameLayout(activity).apply {
+        contentWrap = FrameLayout(activity).apply {
             addView(webView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
             addView(loadingText, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         }
@@ -1248,7 +1551,6 @@ function fixSrc(el, base){
         notesDetail = FrameLayout(activity).apply {
             visibility = GONE
             setBackgroundColor(0xCC000000.toInt())
-            // 居中卡片：屏幕 72% × 62%，不会顶到屏幕边缘被返回栏遮挡
             addView(notesScroll, LayoutParams(
                 (screenW * 0.72f).toInt(), (screenH * 0.62f).toInt(), Gravity.CENTER,
             ))
@@ -1271,10 +1573,141 @@ function fixSrc(el, base){
 
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
 
+        loadShellHtml()
+    }
+
+    private fun loadShellHtml() {
+        val bg = Theme.bgColor(activity)
+        val fg = Theme.readerTextColor(activity)
+        pageLoaded = false
         webView.loadDataWithBaseURL(
-            "https://weread.qq.com/", pageHtml(bg, Theme.readerTextColor(activity)), "text/html", "utf-8", null,
+            "https://weread.qq.com/", pageHtml(bg, fg), "text/html", "utf-8", null,
         )
     }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createWebView(): WebView = WebView(activity).apply {
+        settings.javaScriptEnabled = true
+        settings.textZoom = 100
+        settings.layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
+        settings.useWideViewPort = false
+        settings.loadWithOverviewMode = false
+        settings.domStorageEnabled = false
+        setBackgroundColor(Color.TRANSPARENT)
+        isFocusable = true
+        isFocusableInTouchMode = true
+        addJavascriptInterface(Bridge(), "AndroidBridge")
+        webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (released || view !== webView) return
+                pageLoaded = true
+                // 同步一次性注入全部排版和主题配置，避免异步 capturePosition/restorePosition 竞态把用户拉回第 0 页
+                val cfg = buildInitConfigJson()
+                evalJs("window.initConfig($cfg)") {
+                    if (released) return@evalJs
+                    pendingContent?.let { (b, s, seq) -> deliver(b, s, seq) }
+                }
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                val u = request?.url?.toString() ?: return null
+                if (!u.startsWith("https://wc-reader.local/fonts/")) return null
+                val name = u.substringAfterLast('/')
+                if (!SAFE_FONT_NAME.matches(name)) return null
+                return try {
+                    val stream = activity.assets.open("fonts/$name")
+                    val mime = when {
+                        name.endsWith(".woff2") -> "font/woff2"
+                        name.endsWith(".woff") -> "font/woff"
+                        name.endsWith(".otf") -> "font/otf"
+                        else -> "font/ttf"
+                    }
+                    WebResourceResponse(mime, null, stream).apply {
+                        responseHeaders = mapOf("Access-Control-Allow-Origin" to "*")
+                    }
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?,
+            ): Boolean {
+                val crashed = if (Build.VERSION.SDK_INT >= 26) detail?.didCrash() == true else true
+                android.util.Log.e("ReaderView", "WebView render process gone, crashed=$crashed")
+                mainHandler.post { handleWebViewRenderProcessGone(view) }
+                return true
+            }
+        }
+        webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                message?.let { android.util.Log.i("ReaderJS", it.message()) }
+                return true
+            }
+        }
+    }
+
+    private fun handleWebViewRenderProcessGone(deadView: WebView?) {
+        if (released || deadView !== webView) return
+        webViewAttached = false
+        try {
+            deadView.stopLoading()
+            deadView.removeJavascriptInterface("AndroidBridge")
+            deadView.webViewClient = WebViewClient()
+            deadView.webChromeClient = null
+            contentWrap.removeView(deadView)
+            deadView.destroy()
+        } catch (_: Exception) {
+        }
+        if (webViewRenderCrashes >= MAX_RENDER_CRASH_RETRIES) {
+            showChapterError("渲染进程多次崩溃，请返回书架重试", loadSeq)
+            return
+        }
+        webViewRenderCrashes++
+        activity.showToast("页面渲染异常，正在恢复…")
+        webView = createWebView()
+        webViewAttached = true
+        contentWrap.addView(
+            webView, 0,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+        loadShellHtml()
+        currentChapter()?.let {
+            loadChapter(currentChapterIdx, lastOffset.coerceAtLeast(0), lastPercent)
+        }
+    }
+
+    private fun currentFontFamily(): String = when (Theme.readerFont(activity)) {
+        "serif" -> "'WC-Serif', serif"
+        "sans" -> "'WC-Sans', sans-serif"
+        "kai" -> "'WC-Kai', serif"
+        "xihei" -> "'WC-XiHei', sans-serif"
+        "yozai" -> "'WC-Yozai', serif"
+        "glow" -> "'WC-Glow', sans-serif"
+        "smiley" -> "'WC-Smiley', sans-serif"
+        "mono" -> "monospace"
+        else -> ""
+    }
+
+    private fun buildInitConfigJson(): String = JSONObject().apply {
+        put("fontPx", activity.fontSizeSp.toDouble())
+        put("lineHeight", Theme.lineHeight(activity).toDouble())
+        put("marginPx", Theme.marginPx(activity))
+        put("marginTopPx", Theme.marginTopPx(activity))
+        put("marginBottomPx", Theme.marginBottomPx(activity))
+        put("instant", Theme.instantPage(activity))
+        put("fontFamily", currentFontFamily())
+        put("bold", Theme.readerBold(activity))
+        put("twoColumn", Theme.twoColumn(activity))
+        put("pdfMode", isPdfMode())
+        put("scrollMode", isScrollLayout())
+        put("bg", Theme.toHex(Theme.bgColor(activity)))
+        put("fg", Theme.toHex(Theme.readerTextColor(activity)))
+    }.toString()
 
     /** 胶囊按钮：透明底 + 焦点强调色填充，与书架/设置风格统一 */
     private fun barButton(text: String, fgColor: Int, tag: String? = null, onClick: () -> Unit): TextView =
@@ -1325,40 +1758,31 @@ function fixSrc(el, base){
         chapters.getOrNull(currentChapterIdx + 1)?.chapterUid
 
     fun showChapterContent(content: ChapterContent, seq: Int) {
-        if (seq != loadSeq) return
+        if (released || seq != loadSeq) return
         contentFormat = content.format
-        notes = extractNotesFromHtml(content.html)
+        notes = runCatching { extractNotesFromHtml(content.html) }.getOrDefault(emptyList())
         notesAdapter.notifyDataSetChanged()
         val body = extractBody(content.html)
-        pendingContent = body to content.style
-        // PDF 书籍默认连续滚动，避免分栏裁切页面内容
+        pendingContent = Triple(body, content.style, seq)
         val pdf = isPdfMode()
-        webView.evaluateJavascript("window.setPdfMode($pdf)", null)
-        webView.evaluateJavascript("window.setScrollMode(${pdf || Theme.autoScroll(activity)})", null)
-        if (pageLoaded) deliver(body, content.style)
+        evalJs("window.setPdfMode($pdf); window.setScrollMode(${pdf || Theme.autoScroll(activity)});")
+        if (pageLoaded) deliver(body, content.style, seq)
     }
 
-    /** 从章节 HTML 中提取脚注：
-     *  ① img.qqreader-footnote 的 alt 文本（《理想国》这类）
-     *  ② p.ft 章尾注释块（《与拉玛相会》这类，正文用 a.fr 锚点引用）
-     */
     private fun extractNotesFromHtml(html: String): List<Pair<Int, String>> {
         val out = mutableListOf<Pair<Int, String>>()
-        // ② 章尾注释块
         val ftRegex = Regex(
             "<p[^>]*class=\"[^\"]*\\bft\\b[^\"]*\"[^>]*>(.*?)</p>",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
         )
         for (m in ftRegex.findAll(html)) {
             val inner = m.groupValues[1]
-            val marker = Regex("\\[(\\d+)\\]").find(inner)?.groupValues?.get(1) ?: ""
             val text = inner
                 .replace(Regex("<[^>]+>"), "")
                 .replace(Regex("\\[\\d+\\]"), "")
                 .trim()
             if (text.isNotEmpty()) out.add(out.size to text)
         }
-        // ① 行内图片注释（alt 文本）
         val imgRegex = Regex("<img[^>]*qqreader-footnote[^>]*>", RegexOption.IGNORE_CASE)
         for (m in imgRegex.findAll(html)) {
             val alt = Regex("alt=\"([^\"]*)\"").find(m.value)?.groupValues?.get(1) ?: ""
@@ -1380,15 +1804,17 @@ function fixSrc(el, base){
         return h.substring(contentStart, bodyEnd)
     }
 
-    private fun deliver(body: String, style: String) {
+    private fun deliver(body: String, style: String, seq: Int) {
+        if (released || seq != loadSeq) return
         pendingContent = null
         loadingText.visibility = GONE
-        webView.evaluateJavascript(
-            "window.loadChapterContent(${jsStr(body)}, ${jsStr(style)})", null,
-        )
+        evalJs("window.loadChapterContent(${jsStr(body)}, ${jsStr(style)}, $seq)")
     }
 
-    fun showChapterError(msg: String) {
+    fun showChapterError(msg: String, seq: Int = loadSeq) {
+        if (released || seq != loadSeq) return
+        chapterLoading = false
+        pageTurnInFlight = false
         loadingText.visibility = VISIBLE
         loadingText.text = "加载失败: $msg"
     }
@@ -1398,30 +1824,51 @@ function fixSrc(el, base){
         if (loading) loadingText.text = "加载中..."
     }
 
-    fun loadChapter(idx: Int, resumeOffset: Int, resumePercent: Float = 0f) {
-        if (idx < 0 || idx >= chapters.size) return
-        if (currentChapterIdx != idx && chapters.isNotEmpty()) saveProgress()
+    fun loadChapter(
+        idx: Int,
+        resumeOffset: Int,
+        resumePercent: Float = 0f,
+        goLastPage: Boolean = false,
+        goBottom: Boolean = false,
+    ) {
+        if (released || idx < 0 || idx >= chapters.size) return
+        // 只有真正加载过至少一章后切换章节，才上报/保存上一章进度，避免开书时把进度覆盖成第 0 章
+        if (hasLoadedAnyChapter && currentChapterIdx != idx && chapters.isNotEmpty()) {
+            saveProgress(captureAsync = false)
+        }
+        resetKeyControllers()
         currentChapterIdx = idx
+        pendingLastPage = goLastPage
+        pendingBottom = goBottom
         pendingOffset = if (resumeOffset > 0) resumeOffset else -1
         pendingPercent = resumePercent
         lastOffset = pendingOffset
         lastPercent = pendingPercent
+        chapterLoading = true
+        pageTurnInFlight = false
         loadSeq++
         setLoading(true)
         titleText.text = "${book.title} · ${chapters[idx].title}"
         activity.loadChapterContent(chapters[idx].chapterUid, loadSeq)
     }
 
-    fun onChapterLoadFinished() {
-        chapterLoading = false
+    fun onChapterLoadFinished(seq: Int = loadSeq) {
+        if (released || seq != loadSeq) return
+        // 真正完成由 Bridge.onRendered 解除 chapterLoading；仅在异常或未送达渲染时兜底
+        if (pendingContent == null && loadingText.visibility == VISIBLE && loadingText.text.startsWith("加载失败")) {
+            chapterLoading = false
+        }
     }
-    private var chapterLoading = false
 
     fun currentChapter(): Chapter? = chapters.getOrNull(currentChapterIdx)
 
     /** 捕获当前位置（字符偏移 + 章节百分比） */
     private fun capturePosition(onResult: (Int, Float) -> Unit) {
-        webView.evaluateJavascript("window.capturePosition()") { raw ->
+        if (released || !pageLoaded || !hasLoadedAnyChapter) {
+            onResult(lastOffset, lastPercent)
+            return
+        }
+        evalJs("window.capturePosition()") { raw ->
             val t = raw?.trim()?.trim('"') ?: ""
             val parts = t.split(",")
             val off = parts.getOrNull(0)?.trim()?.toFloatOrNull()?.toInt() ?: -1
@@ -1434,31 +1881,17 @@ function fixSrc(el, base){
 
     fun applyZoom() {
         capturePosition { off, pct ->
-            webView.evaluateJavascript(
-                "window.setZoom(${activity.fontSizeSp}, $off, $pct)", null,
-            )
+            evalJs("window.setZoom(${activity.fontSizeSp}, $off, $pct)")
         }
-        mainHandler.postDelayed({ refreshHud() }, 350)
+        mainHandler.postDelayed({ if (!released) refreshHud() }, 350)
     }
 
-    /** 应用阅读字体与加粗（系统/思源宋体/霞鹜文楷/霞鹜新晰黑/等宽） */
+    /** 应用阅读字体与加粗 */
     fun applyFont() {
-        val family = when (Theme.readerFont(activity)) {
-            "serif" -> "'WC-Serif', serif"
-            "sans" -> "'WC-Sans', sans-serif"
-            "kai" -> "'WC-Kai', serif"
-            "xihei" -> "'WC-XiHei', sans-serif"
-            "yozai" -> "'WC-Yozai', serif"
-            "glow" -> "'WC-Glow', sans-serif"
-            "smiley" -> "'WC-Smiley', sans-serif"
-            "mono" -> "monospace"
-            else -> ""
-        }
+        val family = currentFontFamily()
         val bold = Theme.readerBold(activity)
         capturePosition { off, pct ->
-            webView.evaluateJavascript(
-                "window.setFontFamily(${jsStr(family)}, $bold, $off, $pct)", null,
-            )
+            evalJs("window.setFontFamily(${jsStr(family)}, $bold, $off, $pct)")
         }
     }
 
@@ -1474,16 +1907,13 @@ function fixSrc(el, base){
         hudBottomLeft.setTextColor(sec)
         hudBottomRight.setTextColor(sec)
         updateHudStyle()
-        webView.evaluateJavascript(
-            "window.setTheme('${Theme.toHex(bg)}', '${Theme.toHex(fg)}')", null,
-        )
+        evalJs("window.setTheme('${Theme.toHex(bg)}', '${Theme.toHex(fg)}')")
         refreshHudVisibility()
     }
 
     fun applyLayoutPrefs() {
         val topPad = Theme.marginTopPx(activity)
         val botPad = Theme.marginBottomPx(activity)
-        // 四角信息与正文左右对齐（HUD 悬浮，不占用边距）
         updateHudStyle()
         val hInset = Theme.marginPx(activity)
         hudTopLeft.setPadding(hInset, dip(2), hInset, dip(2))
@@ -1491,9 +1921,8 @@ function fixSrc(el, base){
         hudBottomLeft.setPadding(hInset, dip(2), hInset, dip(2))
         hudBottomRight.setPadding(hInset, dip(2), hInset, dip(2))
         capturePosition { off, pct ->
-            webView.evaluateJavascript(
+            evalJs(
                 "window.setLayoutPrefs(${Theme.lineHeight(activity)}, ${Theme.marginPx(activity)}, $topPad, $botPad, ${Theme.instantPage(activity)}, $off, $pct)",
-                null,
             )
         }
     }
@@ -1508,7 +1937,6 @@ function fixSrc(el, base){
 
     // ---------- 自动滚动 ----------
 
-    /** 应用/关闭连续滚动模式 */
     private fun isPdfMode(): Boolean = contentFormat == "pdf"
 
     private fun isPdfPaged(): Boolean =
@@ -1520,25 +1948,22 @@ function fixSrc(el, base){
     /** 双栏排版切换（会保持当前阅读位置） */
     fun applyColumns() {
         capturePosition { off, pct ->
-            webView.evaluateJavascript(
-                "window.setTwoColumn(${Theme.twoColumn(activity)}, $off, $pct)", null,
-            )
+            evalJs("window.setTwoColumn(${Theme.twoColumn(activity)}, $off, $pct)")
         }
     }
 
     fun applyReaderMode(announce: Boolean = true) {
+        resetKeyControllers()
         val on = isScrollLayout()
         updateHudStyle()
         capturePosition { off0, pct0 ->
             val off = if (off0 >= 0) off0 else lastOffset
             val pct = if (pct0 > 0f) pct0 else lastPercent
-            webView.evaluateJavascript("window.setPdfMode(${isPdfMode()})", null)
-            webView.evaluateJavascript("window.setScrollMode($on)", null)
+            evalJs("window.setPdfMode(${isPdfMode()}); window.setScrollMode($on);")
             mainHandler.postDelayed({
-                webView.evaluateJavascript(
-                    "window.restorePosition($off, $pct)",
-                ) {
-                    if (Theme.autoScroll(activity)) startAutoScroll()
+                if (released) return@postDelayed
+                evalJs("window.restorePosition($off, $pct)") {
+                    if (Theme.autoScroll(activity) && !ttsReading) startAutoScroll()
                     refreshHud()
                 }
             }, 450)
@@ -1552,50 +1977,45 @@ function fixSrc(el, base){
     }
 
     private fun startAutoScroll() {
-        if (!Theme.autoScroll(activity)) return
+        if (released || !Theme.autoScroll(activity)) return
         val level = Theme.scrollSpeed(activity)
         val adaptive = Theme.scrollAdaptive(activity)
         val basePx = 5f + level * 8f
         val cps = 4f + level * 2.5f
-        webView.evaluateJavascript(
-            "window.startAutoScroll($basePx, $cps, $adaptive)", null,
-        )
+        evalJs("window.startAutoScroll($basePx, $cps, $adaptive)")
     }
 
     private fun stopAutoScroll() {
-        webView.evaluateJavascript("window.stopAutoScroll()", null)
+        evalJs("window.stopAutoScroll()")
     }
 
-    /** 滚动速度/方式变化后重新启动（仅当当前确实在滚动时，避免暂停状态被强制启动） */
     fun applyAutoScrollSpeed() {
         if (!Theme.autoScroll(activity)) return
-        webView.evaluateJavascript("window.__autoRaf ? 1 : 0") { running ->
+        evalJs("window.__autoRaf ? 1 : 0") { running ->
             if (running?.contains("1") == true) startAutoScroll()
         }
     }
 
-    /** 顶栏「滚动」按钮：未开启则进入自动滚动；已开启（含暂停中）则再次点击直接关闭 */
     private fun toggleAutoScroll() {
         if (!Theme.autoScroll(activity)) {
             Theme.setAutoScroll(activity, true)
             applyReaderMode()
             return
         }
-        // 已开启：关闭整个滚动阅读模式，回到分页阅读
         Theme.setAutoScroll(activity, false)
         stopAutoScroll()
         applyReaderMode()
         activity.showToast("已关闭滚动阅读")
     }
 
-    /** 打开设置面板时暂停自动滚动，避免在调设置时正文一直跑 */
     fun pauseAutoScrollForPanel() {
+        resetKeyControllers()
         if (Theme.autoScroll(activity)) stopAutoScroll()
     }
 
     // ---------- Edge TTS 朗读（免费在线） ----------
 
-    private var ttsPlayer: com.potaperper.wereadtv.tts.EdgeTtsPlayer? = null
+    private var ttsPlayer: EdgeTtsPlayer? = null
     private var ttsReading = false
     private var ttsPendingNext = false
 
@@ -1608,19 +2028,19 @@ function fixSrc(el, base){
     }
 
     private fun startTtsInternal() {
-        if (ttsReading) return
-        // 先保存一次进度：即使语音服务异常也不会丢阅读位置
-        saveProgress()
+        if (released || ttsReading) return
+        saveProgress(captureAsync = false)
         stopAutoScroll()
         capturePosition { off, _ ->
-            val o = if (off >= 0) off else lastOffset
-            webView.evaluateJavascript("window.textFromOffset($o)") { raw ->
+            if (released) return@capturePosition
+            val o = (if (off >= 0) off else lastOffset).coerceAtLeast(0)
+            evalJs("window.textFromOffset($o)") { raw ->
                 val text = runCatching {
-                    org.json.JSONTokener(raw ?: "").nextValue() as String
+                    JSONTokener(raw ?: "").nextValue() as String
                 }.getOrNull() ?: ""
                 if (text.isBlank()) {
                     activity.showToast("本章没有可朗读的文字")
-                    return@evaluateJavascript
+                    return@evalJs
                 }
                 ttsReading = true
                 ttsPendingNext = false
@@ -1630,31 +2050,31 @@ function fixSrc(el, base){
                 mainHandler.removeCallbacks(ttsWatchdog)
                 mainHandler.postDelayed(ttsWatchdog, 45_000)
                 ttsPlayer?.stop()
-                // 从当前阅读位置开始高亮，避免匹配到本章更早的重复句子
-                webView.evaluateJavascript("window.__ttsCursor = $o; window.clearTtsHighlight && window.clearTtsHighlight()", null)
-                ttsPlayer = com.potaperper.wereadtv.tts.EdgeTtsPlayer(
-                    activity, Theme.edgeVoice(activity),
-                )
+                evalJs("window.setTtsCursorFromRawOffset($o); window.clearTtsHighlight && window.clearTtsHighlight()")
+                ttsPlayer = EdgeTtsPlayer(activity, Theme.edgeVoice(activity))
                 ttsPlayer?.speak(
                     text,
                     onStatus = { s ->
                         mainHandler.post {
-                            if (!ttsReading) return@post
+                            if (released || !ttsReading) return@post
                             showTtsStatus(s)
                             if (s == "开始播放") {
                                 ttsAudioStarted = true
                                 mainHandler.removeCallbacks(ttsWatchdog)
-                                mainHandler.postDelayed({ hideTtsStatus() }, 1500)
+                                mainHandler.postDelayed({ if (!released) hideTtsStatus() }, 1500)
                             }
                         }
                     },
-                    onDone = { mainHandler.post { onTtsChapterDone() } },
+                    onDone = { mainHandler.post { if (!released) onTtsChapterDone() } },
                     onSentence = { sentence ->
-                        val q = org.json.JSONObject.quote(sentence)
-                        webView.evaluateJavascript("window.highlightTts($q)", null)
+                        if (!released && ttsReading) {
+                            val q = JSONObject.quote(sentence)
+                            evalJs("window.highlightTts($q)")
+                        }
                     },
                     onError = { msg ->
                         mainHandler.post {
+                            if (released) return@post
                             ttsReading = false
                             ttsAudioStarted = false
                             mainHandler.removeCallbacks(ttsWatchdog)
@@ -1690,12 +2110,11 @@ function fixSrc(el, base){
         mainHandler.removeCallbacks(ttsWatchdog)
         hideTtsStatus()
         ttsPlayer?.stop()
-        webView.evaluateJavascript("window.clearTtsHighlight && window.clearTtsHighlight()", null)
+        evalJs("window.clearTtsHighlight && window.clearTtsHighlight()")
         updateTtsButton()
-        activity.showToast("已停止朗读")
+        if (!released) activity.showToast("已停止朗读")
     }
 
-    /** 音色切换：正在朗读时停止，下次生效 */
     fun onTtsVoiceChanged() {
         if (ttsReading) stopTts()
     }
@@ -1724,11 +2143,11 @@ function fixSrc(el, base){
         refreshHud()
     }
 
-    /** 向 WebView 询问当前页/总页数（或滚动百分比），刷新四角信息 */
     private fun refreshHud() {
+        if (released || !pageLoaded) return
         if (isPdfPaged() && !Theme.autoScroll(activity)) {
-            webView.evaluateJavascript("window.scrollPageInfo(0.9)") { info ->
-                val raw = info?.trim()?.trim('"') ?: return@evaluateJavascript
+            evalJs("window.scrollPageInfo(0.9)") { info ->
+                val raw = info?.trim()?.trim('"') ?: return@evalJs
                 val parts = raw.split(",")
                 if (parts.size == 2) {
                     val page = parts[0].trim().toIntOrNull() ?: 1
@@ -1739,14 +2158,14 @@ function fixSrc(el, base){
             return
         }
         if (isScrollLayout()) {
-            webView.evaluateJavascript("window.scrollPercent()") { info ->
+            evalJs("window.scrollPercent()") { info ->
                 val pct = info?.trim()?.trim('"')?.toFloatOrNull() ?: 0f
                 updateHud(0, 100, pct)
             }
             return
         }
-        webView.evaluateJavascript("window.pageInfo()") { info ->
-            val raw = info?.trim()?.trim('"') ?: return@evaluateJavascript
+        evalJs("window.pageInfo()") { info ->
+            val raw = info?.trim()?.trim('"') ?: return@evalJs
             val parts = raw.split(",")
             if (parts.size == 2) {
                 val page = parts[0].trim().toIntOrNull() ?: 0
@@ -1792,7 +2211,7 @@ function fixSrc(el, base){
     // ---------- 目录快速跳跃 ----------
 
     private fun handleCatalogDirection(down: Boolean) {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.uptimeMillis()
         val step = if (down) 1 else -1
         if (catalogHoldAt == 0L) catalogHoldAt = now
         if (!catalogFastMode && now - catalogHoldAt >= Theme.fastJumpSec(activity) * 1000L) {
@@ -1839,9 +2258,22 @@ function fixSrc(el, base){
         fastJumpBanner.setTextColor(Theme.secondaryColor(Theme.bgColor(activity)))
     }
 
-    // ---------- 遥控器 ----------
+    // ---------- 遥控器翻页与跳章 ----------
+
+    private fun canTurnPageNow(): Boolean {
+        if (released || !pageLoaded || chapterLoading) return false
+        if (pageTurnInFlight) {
+            if (SystemClock.uptimeMillis() - lastPageTurnAt > 800L) {
+                pageTurnInFlight = false
+            } else {
+                return false
+            }
+        }
+        return true
+    }
 
     private fun jumpChapter(dir: Int, toast: Boolean = true) {
+        if (released || chapters.isEmpty()) return
         val target = currentChapterIdx + dir
         if (target in chapters.indices) {
             loadChapter(target, 0)
@@ -1855,65 +2287,58 @@ function fixSrc(el, base){
         }
     }
 
-    /** PDF 手动翻页：按屏滚动；到边界则跨章 */
-    private fun handlePdfPageTurn(dir: Int) {
-        if (dir > 0) {
-            webView.evaluateJavascript("window.atScrollBottom()") { r ->
-                mainHandler.post {
-                    if (r?.contains("true") == true) {
-                        if (!Theme.autoNextChapter(activity)) {
-                            activity.showToast("已是本章最后一页"); return@post
-                        }
-                        val target = currentChapterIdx + 1
-                        if (target in chapters.indices) {
-                            loadChapter(target, 0, 0f)
-                        } else {
-                            activity.showToast("已经是最后一章")
-                        }
-                    } else {
-                        webView.evaluateJavascript("window.scrollPageSmooth(1, 0.9)", null)
-                        mainHandler.postDelayed({ refreshHud() }, 450)
+    /** PDF 手动翻页：按屏滚动；allowChapterJump=true 且到边界时按 autoNextChapter 决定是否跨章 */
+    private fun handlePdfPageTurn(dir: Int, allowChapterJump: Boolean) {
+        if (!canTurnPageNow()) return
+        pageTurnInFlight = true
+        lastPageTurnAt = SystemClock.uptimeMillis()
+        val probe = if (dir > 0) "window.atScrollBottom()" else "window.atScrollTop()"
+        evalJs(probe) { r ->
+            mainHandler.post {
+                pageTurnInFlight = false
+                if (released || chapterLoading) return@post
+                if (r?.contains("true") == true) {
+                    if (!allowChapterJump || !Theme.autoNextChapter(activity)) {
+                        activity.showToast(if (dir > 0) "已是本章最后一页" else "已是本章第一页")
+                        return@post
                     }
-                }
-            }
-        } else {
-            webView.evaluateJavascript("window.atScrollTop()") { r ->
-                mainHandler.post {
-                    if (r?.contains("true") == true) {
-                        if (!Theme.autoNextChapter(activity)) {
-                            activity.showToast("已是本章第一页"); return@post
-                        }
-                        val target = currentChapterIdx - 1
-                        if (target >= 0) {
-                            pendingBottom = true
-                            loadChapter(target, 0, 0f)
-                        } else {
-                            activity.showToast("已经是第一章")
-                        }
+                    val target = currentChapterIdx + dir
+                    if (target in chapters.indices) {
+                        loadChapter(target, 0, 0f, goBottom = dir < 0)
                     } else {
-                        webView.evaluateJavascript("window.scrollPageSmooth(-1, 0.9)", null)
-                        mainHandler.postDelayed({ refreshHud() }, 450)
+                        activity.showToast(if (dir > 0) "已经是最后一章" else "已经是第一章")
                     }
+                } else {
+                    val stepDir = if (dir > 0) 1 else -1
+                    evalJs("window.scrollPageSmooth($stepDir, 0.9)")
+                    mainHandler.postDelayed({ if (!released) refreshHud() }, 450)
                 }
             }
         }
     }
 
-    /** 翻页；章内边界继续按则跨章 */
+    /** 翻页；章内边界继续按则按 autoNextChapter 决定是否跨章 */
     private fun nextPageOrChapter(dir: Int) {
+        if (!canTurnPageNow()) return
+        pageTurnInFlight = true
+        lastPageTurnAt = SystemClock.uptimeMillis()
         val probe = if (dir > 0) "window.tryNext()" else "window.tryPrev()"
-        webView.evaluateJavascript(probe) { moved ->
+        evalJs(probe) { moved ->
             mainHandler.post {
+                pageTurnInFlight = false
+                if (released || chapterLoading) return@post
                 val isTrue = moved?.contains("true") == true
                 if (!isTrue) {
                     if (!Theme.autoNextChapter(activity)) {
-                        // 已关闭自动跳章：停在章首/章尾，不跳
                         activity.showToast(if (dir > 0) "已是本章最后一页" else "已是本章第一页")
                         return@post
                     }
-                    // 向前翻到章首：加载上一章后跳到其最后一页，而不是上一章开头
-                    if (dir < 0 && currentChapterIdx > 0) pendingLastPage = true
-                    jumpChapter(dir, toast = false)
+                    val target = currentChapterIdx + dir
+                    if (target in chapters.indices) {
+                        loadChapter(target, 0, 0f, goLastPage = dir < 0)
+                    } else {
+                        activity.showToast(if (dir > 0) "已经是最后一章" else "已经是第一章")
+                    }
                 } else {
                     checkChapterEnd()
                 }
@@ -1921,21 +2346,39 @@ function fixSrc(el, base){
         }
     }
 
+    /** 快进翻页：仅在当前章内翻页，绝不跨章 */
+    private fun nextPageOnly(dir: Int) {
+        if (!canTurnPageNow()) return
+        pageTurnInFlight = true
+        lastPageTurnAt = SystemClock.uptimeMillis()
+        val probe = if (dir > 0) "window.tryNext()" else "window.tryPrev()"
+        evalJs(probe) { moved ->
+            mainHandler.post {
+                pageTurnInFlight = false
+                if (released || chapterLoading) return@post
+                if (moved?.contains("true") == true) {
+                    checkChapterEnd()
+                } else {
+                    activity.showToast(if (dir > 0) "已是本章最后一页" else "已是本章第一页")
+                }
+            }
+        }
+    }
+
     private fun checkChapterEnd() {
-        webView.evaluateJavascript("window.pageInfo()") { info ->
-            val raw = info?.trim()?.trim('"') ?: return@evaluateJavascript
+        evalJs("window.pageInfo()") { info ->
+            val raw = info?.trim()?.trim('"') ?: return@evalJs
             val parts = raw.split(",")
             if (parts.size == 2) {
                 val page = parts[0].trim().toIntOrNull() ?: 0
                 val total = parts[1].trim().toIntOrNull() ?: 1
                 updateHud(page, total)
                 saveLocalPosition()
-                if (total > 0 && page >= total - 1) saveProgress()
+                if (total > 0 && page >= total - 1) saveProgress(captureAsync = true)
             }
         }
     }
 
-    /** 翻页时记录本地位置（节流），退出/换章时走 saveProgress */
     private fun saveLocalPosition(force: Boolean = false) {
         val chapter = currentChapter() ?: return
         val now = System.currentTimeMillis()
@@ -1943,13 +2386,12 @@ function fixSrc(el, base){
         lastLocalSaveAt = now
         val chUid = chapter.chapterUid
         capturePosition { off, pct ->
-            com.potaperper.wereadtv.util.LocalProgress.save(
-                activity, book.bookId, chUid, off, pct,
-            )
+            LocalProgress.save(activity, book.bookId, chUid, off, pct)
         }
     }
 
     private fun showTopBar() {
+        resetKeyControllers()
         stopAutoScroll()
         topBarHint.text = if (Theme.backKeyExits(activity)) {
             "提示：再按一次返回键直接回书架"
@@ -1959,18 +2401,21 @@ function fixSrc(el, base){
         topBar.visibility = VISIBLE
         topBarHint.visibility = VISIBLE
         topBar.findFocus()?.clearFocus()
-        // 布局可能尚未完成，延迟聚焦第一个按钮
-        topBar.post { topBarFocusables.firstOrNull()?.requestFocus() }
+        topBar.post { if (!released && topBar.visibility == VISIBLE) topBarFocusables.firstOrNull()?.requestFocus() }
     }
 
-    private fun hideTopBar() {
+    private fun hideTopBar(resumeAutoScroll: Boolean = true) {
+        resetKeyControllers()
         topBarHint.visibility = GONE
         topBar.visibility = GONE
         webView.requestFocus()
-        if (Theme.autoScroll(activity) && !ttsReading) mainHandler.postDelayed({ startAutoScroll() }, 250)
+        if (resumeAutoScroll && Theme.autoScroll(activity) && !ttsReading) {
+            mainHandler.postDelayed({ if (!released && topBar.visibility != VISIBLE && catalogOverlay.visibility != VISIBLE && notesOverlay.visibility != VISIBLE) startAutoScroll() }, 250)
+        }
     }
 
     private fun exitReader() {
+        resetKeyControllers()
         if (ttsReading) {
             ttsReading = false
             ttsAudioStarted = false
@@ -1979,44 +2424,44 @@ function fixSrc(el, base){
             ttsPlayer?.stop()
             updateTtsButton()
         }
-        saveProgress()
+        saveProgress(captureAsync = false)
         onBackToShelf()
     }
 
-    fun saveProgress() {
+    fun saveProgress(captureAsync: Boolean = true) {
+        if (!hasLoadedAnyChapter) return
         val chapter = currentChapter() ?: return
         val chUid = chapter.chapterUid
-        // 本地进度：精确到章节内段落，供本应用恢复
         val off = lastOffset
         val pct = lastPercent
-        com.potaperper.wereadtv.util.LocalProgress.save(
-            activity, book.bookId, chUid, off, pct,
-        )
-        // 云端进度保持与官方 Web 端一致的字段语义：只更新章节，偏移/百分比传 0
-        // （传自定义偏移会导致手机端无法定位，甚至回到章首）
+        LocalProgress.save(activity, book.bookId, chUid, off, pct)
         activity.reportProgress(chUid, 0, 0, contentFormat)
-        // 再异步精确捕获一次，修正本地缓存
-        capturePosition { o2, p2 ->
-            com.potaperper.wereadtv.util.LocalProgress.save(
-                activity, book.bookId, chUid, o2, p2,
-            )
+        if (captureAsync && !released && pageLoaded) {
+            capturePosition { o2, p2 ->
+                LocalProgress.save(activity, book.bookId, chUid, o2, p2)
+            }
         }
     }
 
     // ---------- 目录 ----------
 
     private fun toggleCatalog(show: Boolean) {
+        resetKeyControllers()
         if (show) stopAutoScroll() else exitCatalogFastModeSilently()
         catalogOverlay.visibility = if (show) VISIBLE else GONE
         if (show) {
             resetFastBanner()
             catalogList.post {
-                catalogList.setSelection(currentChapterIdx)
-                catalogList.requestFocus()
+                if (!released && catalogOverlay.visibility == VISIBLE) {
+                    catalogList.setSelection(currentChapterIdx)
+                    catalogList.requestFocus()
+                }
             }
         } else {
             webView.requestFocus()
-            if (Theme.autoScroll(activity) && !ttsReading) mainHandler.postDelayed({ startAutoScroll() }, 250)
+            if (Theme.autoScroll(activity) && !ttsReading) {
+                mainHandler.postDelayed({ if (!released) startAutoScroll() }, 250)
+            }
         }
     }
 
@@ -2031,7 +2476,7 @@ function fixSrc(el, base){
         override fun getItem(position: Int): Chapter = chapters[position]
         override fun getItemId(position: Int): Long = chapters[position].chapterUid
 
-        override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): android.view.View {
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val tv = (convertView as? TextView) ?: TextView(context).apply {
                 textSize = 16f
                 setPadding(dip(20), dip(14), dip(20), dip(14))
@@ -2051,13 +2496,16 @@ function fixSrc(el, base){
             activity.showToast("本章没有注释")
             return
         }
-        hideTopBar()  // 收起顶栏，避免遮挡注释浮窗
+        resetKeyControllers()
+        hideTopBar(resumeAutoScroll = false)
         stopAutoScroll()
         notesDetail.visibility = GONE
         notesOverlay.visibility = VISIBLE
         notesList.post {
-            notesList.setSelection(0)
-            notesList.requestFocus()
+            if (!released && notesOverlay.visibility == VISIBLE) {
+                notesList.setSelection(0)
+                notesList.requestFocus()
+            }
         }
     }
 
@@ -2078,7 +2526,9 @@ function fixSrc(el, base){
         } else {
             notesOverlay.visibility = GONE
             webView.requestFocus()
-            if (Theme.autoScroll(activity) && !ttsReading) mainHandler.postDelayed({ startAutoScroll() }, 250)
+            if (Theme.autoScroll(activity) && !ttsReading) {
+                mainHandler.postDelayed({ if (!released) startAutoScroll() }, 250)
+            }
         }
     }
 
@@ -2087,7 +2537,7 @@ function fixSrc(el, base){
         override fun getItem(position: Int): Pair<Int, String> = notes[position]
         override fun getItemId(position: Int): Long = position.toLong()
 
-        override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): android.view.View {
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val tv = (convertView as? TextView) ?: TextView(context).apply {
                 textSize = 15f
                 setPadding(dip(20), dip(14), dip(20), dip(14))
@@ -2103,46 +2553,47 @@ function fixSrc(el, base){
 
     inner class Bridge {
         @JavascriptInterface
-        fun onRendered(totalPages: Int) {
+        fun onRendered(totalPages: Int, seq: Int) {
             mainHandler.post {
+                if (released || seq != loadSeq) return@post
+                chapterLoading = false
+                hasLoadedAnyChapter = true
+                pageTurnInFlight = false
                 loadingText.visibility = GONE
                 if (ttsPendingNext) {
                     ttsPendingNext = false
-                    mainHandler.postDelayed({ startTtsInternal() }, 300)
+                    mainHandler.postDelayed({ if (!released) startTtsInternal() }, 300)
                     refreshHud()
                     return@post
                 }
                 when {
                     isScrollLayout() -> {
-                        // 滚动模式：按待恢复位置定位；自动滚动模式下继续播放
                         if (pendingBottom) {
                             pendingBottom = false
+                            pendingLastPage = false
                             pendingOffset = -1
                             pendingPercent = 0f
-                            webView.evaluateJavascript(
-                                "window.scrollTo(0, document.body.scrollHeight)",
-                            ) {
+                            evalJs("window.scrollTo(0, document.body.scrollHeight)") {
                                 lastOffset = -1
                                 lastPercent = 100f
                                 if (Theme.autoScroll(activity)) {
-                                    mainHandler.postDelayed({ startAutoScroll() }, 250)
+                                    mainHandler.postDelayed({ if (!released) startAutoScroll() }, 250)
                                 }
                                 refreshHud()
                             }
                         } else {
                             val off = pendingOffset
                             val pct = pendingPercent
+                            pendingLastPage = false
                             pendingOffset = -1
                             pendingPercent = 0f
-                            webView.evaluateJavascript(
-                                "window.restorePosition($off, $pct)",
-                            ) {
+                            evalJs("window.restorePosition($off, $pct)") {
                                 if (off < 0 && pct <= 0f) {
                                     lastOffset = -1
                                     lastPercent = 0f
                                 }
                                 if (Theme.autoScroll(activity)) {
-                                    mainHandler.postDelayed({ startAutoScroll() }, 250)
+                                    mainHandler.postDelayed({ if (!released) startAutoScroll() }, 250)
                                 }
                                 refreshHud()
                             }
@@ -2150,30 +2601,46 @@ function fixSrc(el, base){
                     }
                     pendingLastPage -> {
                         pendingLastPage = false
-                        webView.evaluateJavascript("window.gotoLast()") { refreshHud() }
+                        pendingBottom = false
+                        pendingOffset = -1
+                        pendingPercent = 0f
+                        evalJs("window.gotoLast()") {
+                            refreshHud()
+                            capturePosition { _, _ -> }
+                        }
                     }
                     pendingOffset >= 0 || pendingPercent > 0f -> {
                         val off = pendingOffset
                         val pct = pendingPercent
+                        pendingBottom = false
                         pendingOffset = -1
                         pendingPercent = 0f
-                        webView.evaluateJavascript(
-                            "window.restorePosition($off, $pct)",
-                        ) {
+                        evalJs("window.restorePosition($off, $pct)") {
                             lastOffset = off
                             lastPercent = pct
                             refreshHud()
                         }
                     }
-                    else -> refreshHud()
+                    else -> {
+                        pendingBottom = false
+                        refreshHud()
+                    }
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun onLayoutChanged(totalPages: Int, seq: Int) {
+            mainHandler.post {
+                if (released || seq != loadSeq) return@post
+                refreshHud()
             }
         }
 
         @JavascriptInterface
         fun onScrollChapterEnd() {
             mainHandler.post {
-                if (!Theme.autoScroll(activity)) return@post
+                if (released || chapterLoading || !Theme.autoScroll(activity)) return@post
                 val target = currentChapterIdx + 1
                 if (target in chapters.indices) {
                     loadChapter(target, 0, 0f)
@@ -2215,18 +2682,22 @@ function fixSrc(el, base){
     fun release() {
         if (released) return
         released = true
-        mainHandler.removeCallbacks(clockRunnable)
-        mainHandler.removeCallbacks(autoSaveRunnable)
-        mainHandler.removeCallbacks(ttsWatchdog)
+        webViewAttached = false
+        resetKeyControllers()
+        mainHandler.removeCallbacksAndMessages(null)
         try {
             ttsPlayer?.stop()
             ttsPlayer = null
         } catch (_: Exception) {
         }
-        webView.apply {
-            stopLoading()
-            (parent as? ViewGroup)?.removeView(this)
-            destroy()
+        try {
+            webView.stopLoading()
+            webView.removeJavascriptInterface("AndroidBridge")
+            webView.webViewClient = WebViewClient()
+            webView.webChromeClient = null
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.destroy()
+        } catch (_: Exception) {
         }
     }
 }

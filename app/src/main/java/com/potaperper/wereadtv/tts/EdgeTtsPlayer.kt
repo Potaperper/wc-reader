@@ -35,24 +35,33 @@ class EdgeTtsPlayer(
         private const val TRUSTED_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
         private const val WSS_BASE =
             "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1"
-        private const val CHROMIUM_VERSION = "143.0.3650.75"
         private const val SEC_MS_GEC_VERSION = "2-143.0.3650.75"
         private val POISON = File("")
+
+        /** 进程级单例 OkHttpClient，避免每次朗读/跨章泄漏线程池与连接池 */
+        private val sharedHttp: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .build()
+        }
     }
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
+    private val appContext = ctx.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val playerLock = Any()
 
     @Volatile
     private var stopFlag = false
 
-    private var producer: Thread? = null
-    private var consumer: Thread? = null
+    @Volatile
+    private var activeWs: WebSocket? = null
 
     @Volatile
+    private var activeQueue: LinkedBlockingQueue<Pair<File, String>>? = null
+
+    private var producer: Thread? = null
+    private var consumer: Thread? = null
     private var currentPlayer: MediaPlayer? = null
 
     fun speak(
@@ -69,13 +78,19 @@ class EdgeTtsPlayer(
             onError("没有可朗读的文字")
             return
         }
-        val dir = File(ctx.cacheDir, "edge_tts").apply { mkdirs() }
-        dir.listFiles()?.forEach { it.delete() }
+        val baseDir = File(appContext.cacheDir, "edge_tts").apply { mkdirs() }
+        // 清理上一次残留的旧会话目录
+        baseDir.listFiles()?.forEach { old ->
+            try { old.deleteRecursively() } catch (_: Exception) {}
+        }
+        val sessionDir = File(baseDir, "s_${System.nanoTime()}").apply { mkdirs() }
         val queue = LinkedBlockingQueue<Pair<File, String>>(3)
+        activeQueue = queue
         val errorOnce = AtomicBoolean(false)
         fun fail(msg: String) {
             if (errorOnce.compareAndSet(false, true)) {
                 stopFlag = true
+                queue.clear()
                 mainHandler.post { onError(msg) }
             }
         }
@@ -85,67 +100,94 @@ class EdgeTtsPlayer(
             try {
                 for ((idx, chunk) in chunks.withIndex()) {
                     if (stopFlag) break
-                    val file = File(dir, "part_$idx.mp3")
+                    val file = File(sessionDir, "part_$idx.mp3")
                     val ok = synthesizeWithRetry(chunk, file)
                     if (!ok) {
                         if (!stopFlag) fail("语音服务连接失败，请检查网络后重试")
                         break
                     }
-                    if (stopFlag) break
-                    queue.put(file to chunk)
+                    if (stopFlag) {
+                        try { file.delete() } catch (_: Exception) {}
+                        break
+                    }
+                    while (!stopFlag) {
+                        if (queue.offer(file to chunk, 300, TimeUnit.MILLISECONDS)) break
+                    }
                 }
-                queue.put(POISON to "")
-            } catch (e: InterruptedException) {
+                if (!stopFlag) {
+                    queue.offer(POISON to "", 2, TimeUnit.SECONDS)
+                }
+            } catch (_: InterruptedException) {
                 // stopped
             } catch (e: Exception) {
                 if (!stopFlag) fail("语音合成失败：${e.message}")
             }
-        }.apply { name = "edge-tts-synth"; start() }
+        }.apply { name = "edge-tts-synth"; isDaemon = true; start() }
 
         consumer = Thread {
             var started = false
             try {
                 while (!stopFlag) {
-                    val item = queue.take()
+                    val item = queue.poll(300, TimeUnit.MILLISECONDS) ?: continue
                     val file = item.first
                     if (file === POISON) break
                     try {
+                        if (stopFlag) break
                         if (!started) {
                             started = true
-                            mainHandler.post { onStatus("开始播放") }
+                            mainHandler.post { if (!stopFlag) onStatus("开始播放") }
                         }
-                        mainHandler.post { onSentence(item.second) }
+                        mainHandler.post { if (!stopFlag) onSentence(item.second) }
                         playFile(file)
                     } finally {
-                        file.delete()
+                        try { file.delete() } catch (_: Exception) {}
                     }
                 }
-                if (!stopFlag) mainHandler.post { onDone() }
-            } catch (e: InterruptedException) {
+                if (!stopFlag) mainHandler.post { if (!stopFlag) onDone() }
+            } catch (_: InterruptedException) {
                 // stopped
             } catch (e: Exception) {
                 if (!stopFlag) fail("语音播放失败：${e.message}")
+            } finally {
+                try { sessionDir.deleteRecursively() } catch (_: Exception) {}
             }
-        }.apply { name = "edge-tts-play"; start() }
+        }.apply { name = "edge-tts-play"; isDaemon = true; start() }
     }
 
     fun stop() {
         stopFlag = true
-        try { currentPlayer?.stop() } catch (_: Exception) {}
-        try { currentPlayer?.release() } catch (_: Exception) {}
-        currentPlayer = null
+        try { activeWs?.cancel() } catch (_: Exception) {}
+        activeWs = null
+        activeQueue?.clear()
+        activeQueue = null
+        synchronized(playerLock) {
+            val mp = currentPlayer
+            currentPlayer = null
+            if (mp != null) {
+                try { mp.stop() } catch (_: Exception) {}
+                try { mp.release() } catch (_: Exception) {}
+            }
+        }
         producer?.interrupt()
         consumer?.interrupt()
         producer = null
         consumer = null
-        File(ctx.cacheDir, "edge_tts").listFiles()?.forEach { it.delete() }
     }
 
     private fun playFile(file: File) {
         if (stopFlag || !file.exists() || file.length() == 0L) return
         val mp = MediaPlayer()
-        currentPlayer = mp
         val latch = CountDownLatch(1)
+        val registered = synchronized(playerLock) {
+            if (stopFlag) {
+                try { mp.release() } catch (_: Exception) {}
+                false
+            } else {
+                currentPlayer = mp
+                true
+            }
+        }
+        if (!registered) return
         try {
             mp.setDataSource(file.absolutePath)
             mp.setOnCompletionListener { latch.countDown() }
@@ -154,14 +196,21 @@ class EdgeTtsPlayer(
                 true
             }
             mp.prepare()
-            mp.start()
+            synchronized(playerLock) {
+                if (stopFlag || currentPlayer !== mp) return
+                mp.start()
+            }
             while (!latch.await(200, TimeUnit.MILLISECONDS)) {
                 if (stopFlag) break
             }
         } finally {
-            try { mp.stop() } catch (_: Exception) {}
-            try { mp.release() } catch (_: Exception) {}
-            if (currentPlayer === mp) currentPlayer = null
+            synchronized(playerLock) {
+                if (currentPlayer === mp) {
+                    currentPlayer = null
+                    try { mp.stop() } catch (_: Exception) {}
+                    try { mp.release() } catch (_: Exception) {}
+                }
+            }
         }
     }
 
@@ -169,13 +218,20 @@ class EdgeTtsPlayer(
         repeat(2) { attempt ->
             if (stopFlag) return false
             if (synthesize(text, out)) return true
-            if (attempt == 0) Thread.sleep(400)
+            if (attempt == 0 && !stopFlag) {
+                try {
+                    Thread.sleep(400)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
         }
         return false
     }
 
     /** 单句合成：一个 WebSocket 请求，收集 MP3 字节写入文件 */
     private fun synthesize(text: String, out: File): Boolean {
+        if (stopFlag) return false
         val connId = UUID.randomUUID().toString().replace("-", "")
         val token = EdgeTtsToken.generate(System.currentTimeMillis(), TRUSTED_TOKEN)
         val url = "$WSS_BASE?TrustedClientToken=$TRUSTED_TOKEN" +
@@ -183,11 +239,14 @@ class EdgeTtsPlayer(
         val request = Request.Builder()
             .url(url)
             .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" +
-                " (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" +
+                    " (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+            )
             .header("Pragma", "no-cache")
             .header("Cache-Control", "no-cache")
-            .header("Cookie", "muid=" + UUID.randomUUID().toString().replace("-", "").uppercase() + ";")
+            .header("Cookie", "muid=" + UUID.randomUUID().toString().replace("-", "").uppercase(Locale.US) + ";")
             .build()
 
         val done = CountDownLatch(1)
@@ -195,10 +254,14 @@ class EdgeTtsPlayer(
         val audio = ByteArrayOutputStream()
         val requestId = UUID.randomUUID().toString().replace("-", "")
         val date = httpDate()
-        val wsRef = arrayOfNulls<WebSocket>(1)
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (stopFlag) {
+                    webSocket.cancel()
+                    done.countDown()
+                    return
+                }
                 val config = "X-Timestamp:$date\r\n" +
                     "Content-Type:application/json; charset=utf-8\r\n" +
                     "Path:speech.config\r\n\r\n" +
@@ -218,7 +281,8 @@ class EdgeTtsPlayer(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text.contains("Path:turn.end")) {
-                    success.set(audio.size() > 0)
+                    val hasAudio = synchronized(audio) { audio.size() > 0 }
+                    success.set(hasAudio)
                     done.countDown()
                     webSocket.close(1000, null)
                 }
@@ -231,7 +295,9 @@ class EdgeTtsPlayer(
                 if (data.size < 2 + headerLen) return
                 val header = String(data, 2, headerLen, Charsets.UTF_8)
                 if (header.contains("Path:audio")) {
-                    audio.write(data, 2 + headerLen, data.size - 2 - headerLen)
+                    synchronized(audio) {
+                        audio.write(data, 2 + headerLen, data.size - 2 - headerLen)
+                    }
                 }
             }
 
@@ -243,8 +309,8 @@ class EdgeTtsPlayer(
                 done.countDown()
             }
         }
-        val ws = http.newWebSocket(request, listener)
-        wsRef[0] = ws
+        val ws = sharedHttp.newWebSocket(request, listener)
+        activeWs = ws
 
         val timeoutTask = Runnable {
             try { ws.cancel() } catch (_: Exception) {}
@@ -254,16 +320,20 @@ class EdgeTtsPlayer(
         return try {
             done.await(22, TimeUnit.SECONDS)
             mainHandler.removeCallbacks(timeoutTask)
-            if (stopFlag || !success.get() || audio.size() == 0) {
+            val bytes = synchronized(audio) {
+                if (audio.size() > 0) audio.toByteArray() else null
+            }
+            if (stopFlag || !success.get() || bytes == null) {
                 false
             } else {
-                FileOutputStream(out).use { it.write(audio.toByteArray()) }
+                FileOutputStream(out).use { it.write(bytes) }
                 true
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             mainHandler.removeCallbacks(timeoutTask)
             false
         } finally {
+            if (activeWs === ws) activeWs = null
             try { ws.cancel() } catch (_: Exception) {}
         }
     }

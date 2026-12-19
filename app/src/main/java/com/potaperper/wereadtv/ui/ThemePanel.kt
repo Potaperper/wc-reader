@@ -27,11 +27,13 @@ class ThemePanel(
 ) : FrameLayout(activity) {
 
     companion object {
-        private const val TAB_BG = 0
-        private const val TAB_LAYOUT = 1
-        private const val TAB_EXTRA = 2
-        private const val TAB_ACCOUNT = 3
-        private const val TAB_ABOUT = 4
+        const val TAB_BG = 0
+        const val TAB_LAYOUT = 1
+        const val TAB_EXTRA = 2
+        const val TAB_ACCOUNT = 3
+        const val TAB_ABOUT = 4
+
+        private val typefaceCache = mutableMapOf<String, android.graphics.Typeface?>()
 
         // 统一强调色（与阅读器链接色一致）
         private const val ACCENT = 0xFF4A90D9.toInt()
@@ -410,6 +412,7 @@ class ThemePanel(
 
     /** 色值输入放在独立弹窗里，避免误触输入法 */
     private fun showHexDialog() {
+        if (!activity.isUiAlive()) return
         val dialog = android.app.Dialog(
             activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
         )
@@ -456,10 +459,15 @@ class ThemePanel(
             }
         }
         val copyBtn = actionButton("复制当前色值") {
-            val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                as android.content.ClipboardManager
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("WC-reader 色值", input.text))
-            activity.showToast("已复制 ${input.text}")
+            runCatching {
+                val cm = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("WC-reader 色值", input.text))
+            }.onSuccess {
+                activity.showToast("已复制 ${input.text}")
+            }.onFailure {
+                activity.showToast("复制失败，请稍后重试")
+            }
         }
         val cancelBtn = actionButton("取消") { dialog.dismiss() }
 
@@ -622,6 +630,7 @@ class ThemePanel(
     /** 字体预览用 typeface；字体文件缺失时退回系统字体 */
     /** 字体二级选择弹窗：列表里每项用对应字体渲染自己的名字 */
     private fun showFontDialog() {
+        if (!activity.isUiAlive()) return
         val dialog = android.app.Dialog(
             activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen,
         )
@@ -722,21 +731,29 @@ class ThemePanel(
         }
     }
 
-    private fun fontTypeface(key: String): android.graphics.Typeface? = try {
-        when (key) {
-            "system" -> null
-            "serif" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_serif.ttf")
-            "sans" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_sans.ttf")
-            "kai" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_kai.ttf")
-            "xihei" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_xihei.ttf")
-            "yozai" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_yozai.ttf")
-            "glow" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_glow.ttf")
-            "smiley" -> android.graphics.Typeface.createFromAsset(activity.assets, "fonts/preview_smiley.ttf")
-            "mono" -> android.graphics.Typeface.MONOSPACE
-            else -> null
+    private fun fontTypeface(key: String): android.graphics.Typeface? {
+        if (key == "system") return null
+        if (key == "mono") return android.graphics.Typeface.MONOSPACE
+        synchronized(typefaceCache) {
+            if (typefaceCache.containsKey(key)) return typefaceCache[key]
         }
-    } catch (e: Exception) {
-        null
+        val path = when (key) {
+            "serif" -> "fonts/preview_serif.ttf"
+            "sans" -> "fonts/preview_sans.ttf"
+            "kai" -> "fonts/preview_kai.ttf"
+            "xihei" -> "fonts/preview_xihei.ttf"
+            "yozai" -> "fonts/preview_yozai.ttf"
+            "glow" -> "fonts/preview_glow.ttf"
+            "smiley" -> "fonts/preview_smiley.ttf"
+            else -> return null
+        }
+        val tf = try {
+            android.graphics.Typeface.createFromAsset(activity.assets, path)
+        } catch (_: Exception) {
+            null
+        }
+        synchronized(typefaceCache) { typefaceCache[key] = tf }
+        return tf
     }
 
     // ---------- 额外功能内容 ----------
@@ -751,7 +768,7 @@ class ThemePanel(
         updateLineLabel = prefRow("下载线路")
         speedTestBtn = actionButton("测速并选择最快线路") {
             activity.speedTestUpdate { msg ->
-                refreshLayoutLabels()
+                if (isAttachedToWindow && activity.isUiAlive()) refreshLayoutLabels()
                 activity.showToast(msg)
             }
         }
@@ -1113,7 +1130,7 @@ class ThemePanel(
                 if (focusedView != null && !inNav) {
                     // 先回到左侧导航，再按一次才退出设置
                     contentFocused = false
-                    navBg.requestFocus()
+                    navItems.getOrElse(tab) { navBg }.requestFocus()
                     return true
                 }
                 onDismiss()
@@ -1140,16 +1157,7 @@ class ThemePanel(
                     }
                     if (consumeAdjust(dir)) return true
                 } else if (tab == TAB_ABOUT) {
-                    if (autoUpdateLabel.hasFocus()) {
-                        Theme.setAutoCheckUpdate(activity, !Theme.autoCheckUpdate(activity))
-                        refreshLayoutLabels()
-                        return true
-                    }
-                    if (silentUpdateLabel.hasFocus()) {
-                        Theme.setSilentUpdate(activity, !Theme.silentUpdate(activity))
-                        refreshLayoutLabels()
-                        return true
-                    }
+                    if (consumeAdjust(dir)) return true
                 }
             }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -1278,6 +1286,10 @@ class ThemePanel(
             darkModeLabel -> toggleDarkMode()
             autoUpdateLabel -> {
                 Theme.setAutoCheckUpdate(activity, !Theme.autoCheckUpdate(activity))
+                refreshLayoutLabels()
+            }
+            silentUpdateLabel -> {
+                Theme.setSilentUpdate(activity, !Theme.silentUpdate(activity))
                 refreshLayoutLabels()
             }
             else -> return false
@@ -1436,6 +1448,7 @@ class ThemePanel(
             val t = pad.toFloat()
             val r = width.toFloat() - pad
             val b = height.toFloat() - pad
+            if (r <= l || b <= t) return
             // 色相渐变
             paint.style = Paint.Style.FILL
             paint.shader = android.graphics.LinearGradient(
@@ -1538,6 +1551,7 @@ class ThemePanel(
             val t = pad.toFloat()
             val r = width.toFloat() - pad
             val b = height.toFloat() - pad
+            if (r <= l || b <= t) return
             val full = Color.HSVToColor(floatArrayOf(hue, sat, 1f))
             paint.style = Paint.Style.FILL
             paint.shader = android.graphics.LinearGradient(

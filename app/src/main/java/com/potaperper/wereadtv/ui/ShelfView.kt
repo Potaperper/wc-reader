@@ -45,7 +45,11 @@ class ShelfView(
     private lateinit var recyclerView: RecyclerView
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor: ExecutorService = Executors.newFixedThreadPool(4)
-    private val coverCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    private val maxCacheBytes = minOf(
+        16 * 1024 * 1024,
+        (Runtime.getRuntime().maxMemory() / 10).toInt(),
+    ).coerceAtLeast(4 * 1024 * 1024)
+    private val coverCache = object : LruCache<String, Bitmap>(maxCacheBytes) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
 
@@ -289,24 +293,67 @@ class ShelfView(
     }
 
     private fun loadCoverAsync(url: String, view: ImageView) {
-        if (url.isEmpty()) return
+        if (released || url.isEmpty()) return
         view.tag = url
         ioExecutor.execute {
+            if (released) return@execute
+            var conn: HttpURLConnection? = null
             val bmp = try {
-                val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000
-                conn.readTimeout = 15000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                conn.inputStream.use { BitmapFactory.decodeStream(it) }
-            } catch (e: Exception) {
+                val c = URL(url).openConnection() as HttpURLConnection
+                conn = c
+                c.connectTimeout = 8000
+                c.readTimeout = 15000
+                c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                val bytes = c.inputStream.use { ins ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    val maxBytes = 2 * 1024 * 1024
+                    var total = 0
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) return@use null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                } ?: return@execute
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                var sample = 1
+                val targetW = 300
+                val targetH = 420
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    while (bounds.outWidth / sample > targetW * 2 || bounds.outHeight / sample > targetH * 2) {
+                        sample *= 2
+                    }
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            } catch (_: Throwable) {
                 null
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
+            if (released) return@execute
             if (bmp != null) coverCache.put(url, bmp)
             mainHandler.post {
-                // 单元格可能已被回收复用到另一本书，只有 URL 匹配才显示
-                if (view.tag == url) view.setImageBitmap(bmp)
+                if (!released && view.tag == url) view.setImageBitmap(bmp)
             }
         }
+    }
+
+    private var released = false
+
+    fun release() {
+        if (released) return
+        released = true
+        mainHandler.removeCallbacksAndMessages(null)
+        try { ioExecutor.shutdownNow() } catch (_: Exception) {}
+        try { coverCache.evictAll() } catch (_: Exception) {}
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -58,12 +58,21 @@ public final class EdgeTtsToken {
 
     /** The input clock is Unix milliseconds; the token is valid for one five-minute window. */
     public static String generate(long unixTimestampMillis, String trustedClientToken) {
-        long seconds = Math.floorDiv(unixTimestampMillis, 1_000L) + WINDOWS_EPOCH_SECONDS;
-        long ticks = Math.floorDiv(seconds, 300L) * 300L * 10_000_000L;
+        long seconds = floorDiv(unixTimestampMillis, 1_000L) + WINDOWS_EPOCH_SECONDS;
+        long ticks = floorDiv(seconds, 300L) * 300L * 10_000_000L;
         byte[] data = (ticks + trustedClientToken).getBytes(StandardCharsets.US_ASCII);
         byte[] digest = modifiedSha256(data);
         int[] cs64 = cs64Digest(data, digest);
         return hexLE(cs64[0]) + hexLE(cs64[1]) + "-" + toHex(digest);
+    }
+
+    /** API 21+ compatible replacement for Math.floorDiv(long, long) (added in API 24). */
+    private static long floorDiv(long x, long y) {
+        long r = x / y;
+        if ((x ^ y) < 0 && (r * y != x)) {
+            r--;
+        }
+        return r;
     }
 
     private static int sigma0(int v) {

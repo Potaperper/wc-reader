@@ -5,6 +5,7 @@ import android.util.Log
 import com.potaperper.wereadtv.util.Encoding
 import com.potaperper.wereadtv.util.WereadCrypto
 import com.potaperper.wereadtv.util.WereadDecrypt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -16,7 +17,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
@@ -46,6 +50,7 @@ class WeReadApi(context: Context) {
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val renewMutex = Mutex()
+    private val cookieLock = Any()
 
     // ---------- Cookie ----------
 
@@ -76,8 +81,11 @@ class WeReadApi(context: Context) {
         }.toMap()
 
     private fun updateCookie(newValues: Map<String, String>) {
-        val merged = parseCookie(cookie).toMutableMap().apply { putAll(newValues) }
-        cookie = stringifyCookie(merged)
+        if (newValues.isEmpty()) return
+        synchronized(cookieLock) {
+            val merged = parseCookie(cookie).toMutableMap().apply { putAll(newValues) }
+            cookie = stringifyCookie(merged)
+        }
     }
 
     // ---------- HTTP 基础 ----------
@@ -103,9 +111,20 @@ class WeReadApi(context: Context) {
         if (useCookie && cookie.isNotEmpty()) builder.header("Cookie", cookie)
         val client = if (longPoll) longPollHttp else http
         client.newCall(builder.build()).execute().use { resp ->
-            val body = resp.body?.string() ?: "{}"
-            val json = JSONObject(body)
+            val body = resp.body?.string() ?: ""
+            if (!resp.isSuccessful && body.isEmpty()) {
+                throw IOException("接口响应异常 HTTP ${resp.code}")
+            }
+            val json = try {
+                if (body.isBlank()) JSONObject() else JSONObject(body)
+            } catch (e: JSONException) {
+                throw IOException("接口返回非 JSON 数据 (HTTP ${resp.code})", e)
+            }
             if (isAuthFailure(json)) throw AuthExpiredException(json.optString("errMsg"))
+            if (!resp.isSuccessful) {
+                val msg = json.optString("errMsg", "").ifEmpty { "HTTP ${resp.code}" }
+                throw IOException("接口错误: $msg")
+            }
             resp.headers("Set-Cookie") to json
         }
     }
@@ -124,11 +143,17 @@ class WeReadApi(context: Context) {
         if (useCookie && cookie.isNotEmpty()) builder.header("Cookie", cookie)
         extraHeaders.forEach { (k, v) -> builder.header(k, v) }
         http.newCall(builder.build()).execute().use { resp ->
-            val text = resp.body?.string() ?: "{}"
-            val json = try { JSONObject(text) } catch (e: Exception) {
+            val text = resp.body?.string() ?: ""
+            val json = try {
+                if (text.isBlank()) JSONObject() else JSONObject(text)
+            } catch (_: JSONException) {
                 JSONObject().put("rawText", text)
             }
             if (isAuthFailure(json)) throw AuthExpiredException(json.optString("errMsg"))
+            if (!resp.isSuccessful) {
+                val msg = json.optString("errMsg", "").ifEmpty { "HTTP ${resp.code}" }
+                throw IOException("接口错误: $msg")
+            }
             resp.headers("Set-Cookie") to json
         }
     }
@@ -199,7 +224,17 @@ class WeReadApi(context: Context) {
                 .header("Cookie", cookie)
                 .post(body.toString().toRequestBody(jsonMediaType))
             http.newCall(builder.build()).execute().use { resp ->
-                val json = JSONObject(resp.body?.string() ?: "{}")
+                val text = resp.body?.string() ?: ""
+                if (!resp.isSuccessful || text.isBlank()) {
+                    Log.w(TAG, "Cookie 续期 HTTP ${resp.code}")
+                    return false
+                }
+                val json = try {
+                    JSONObject(text)
+                } catch (e: JSONException) {
+                    Log.w(TAG, "Cookie 续期返回非 JSON: ${e.message}")
+                    return false
+                }
                 if (json.optInt("succ", 0) == 1) {
                     val setCookies = extractSetCookies(resp.headers("Set-Cookie"))
                     if (setCookies.isNotEmpty()) updateCookie(setCookies)
@@ -210,6 +245,8 @@ class WeReadApi(context: Context) {
                     false
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "Cookie 续期异常: ${e.message}")
             false
@@ -288,19 +325,18 @@ class WeReadApi(context: Context) {
     // ---------- 书架 / 书籍 / 章节 ----------
 
     /** bookInfo 缓存：书籍的 format 不变，避免每次切章都请求 */
-    private val bookInfoCache = mutableMapOf<String, JSONObject>()
+    private val bookInfoCache = ConcurrentHashMap<String, JSONObject>()
 
     suspend fun shelfSync(): JSONArray = withRetry {
         val (_, json) = get("/web/shelf/sync")
         json.optJSONArray("books") ?: JSONArray()
     }
 
-    /** 书籍详情（含 format），带缓存 */
+    /** 书籍详情（含 format），带并发安全缓存 */
     suspend fun bookInfo(bookId: String): JSONObject = withRetry {
-        bookInfoCache.getOrPut(bookId) {
-            val (_, json) = get("/web/book/info", mapOf("bookId" to bookId))
-            json
-        }
+        bookInfoCache[bookId]?.let { return@withRetry it }
+        val (_, json) = get("/web/book/info", mapOf("bookId" to bookId))
+        bookInfoCache.putIfAbsent(bookId, json) ?: json
     }
 
     /** 章节目录 */
@@ -355,20 +391,31 @@ class WeReadApi(context: Context) {
 
     private fun chapterKey(bookId: String, uid: Long) = "$bookId:$uid"
 
-    /** 取章节内容：命中缓存直接返回；并发请求同一章会合并 */
+    /** 取章节内容：命中缓存直接返回；并发请求同一章会原子合并 */
     suspend fun chapterContent(bookId: String, chapterUid: Long): Triple<String, String, String> {
         val key = chapterKey(bookId, chapterUid)
-        chapterCache[key]?.let { return it }
-        val running = synchronized(chapterInFlight) { chapterInFlight[key] }
-        if (running != null) return running.await()
-        val deferred = scope.async { fetchChapter(bookId, chapterUid) }
-        synchronized(chapterInFlight) { chapterInFlight[key] = deferred }
-        try {
+        synchronized(chapterCache) { chapterCache[key] }?.let { return it }
+        var isOwner = false
+        val deferred = synchronized(chapterInFlight) {
+            chapterInFlight[key] ?: run {
+                isOwner = true
+                scope.async { fetchChapter(bookId, chapterUid) }.also {
+                    chapterInFlight[key] = it
+                }
+            }
+        }
+        return try {
             val result = deferred.await()
-            synchronized(chapterCache) { chapterCache[key] = result }
-            return result
+            if (isOwner) {
+                synchronized(chapterCache) { chapterCache[key] = result }
+            }
+            result
         } finally {
-            synchronized(chapterInFlight) { chapterInFlight.remove(key) }
+            if (isOwner) {
+                synchronized(chapterInFlight) {
+                    if (chapterInFlight[key] === deferred) chapterInFlight.remove(key)
+                }
+            }
         }
     }
 
@@ -379,6 +426,8 @@ class WeReadApi(context: Context) {
         repeat(3) { attempt ->
             try {
                 return fetchChapterOnce(bookId, chapterUid)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: AuthExpiredException) {
                 if (renewCookie()) return fetchChapterOnce(bookId, chapterUid)
                 throw e

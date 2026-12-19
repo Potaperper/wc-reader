@@ -1,4 +1,4 @@
-﻿package com.potaperper.wereadtv.ui
+package com.potaperper.wereadtv.ui
 
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -100,7 +100,7 @@ class UpdateDialog(
                 onDownload()
             }
         }
-        val bgBtn = button("后台下载") { onBackgroundDownload() }
+        val bgBtn = button("后台下载") { if (!downloading) onBackgroundDownload() }
         val copyBtn = button("复制下载链接") { onCopyLink() }
         val ignoreBtn = button("忽略此版本") { onIgnoreVersion() }
         val neverBtn = button("不再提示") { onDisableAutoCheck() }
@@ -173,6 +173,7 @@ class UpdateDialog(
         }
 
     fun setProgress(pct: Int) {
+        if (!isAttachedToWindow) return
         progressBar.progress = pct
         progressText.text = "$pct%"
         if (pct >= 100) {
@@ -181,10 +182,12 @@ class UpdateDialog(
     }
 
     fun setStatus(text: String) {
+        if (!isAttachedToWindow) return
         statusText.text = text
     }
 
     fun setDownloadFailed(msg: String) {
+        if (!isAttachedToWindow) return
         downloading = false
         progressBar.visibility = GONE
         progressText.visibility = GONE
